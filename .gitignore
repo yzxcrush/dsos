@@ -1,3 +1,15 @@
-﻿_verify_out/
+# Python
 __pycache__/
 *.pyc
+# 构建产物/临时快照（发布物不含镜像，镜像请用 build_dsos.py 本地生成）
+*.img
+*.ppm
+_verify_out/
+ds/_verify_all_logs/
+ds/_*
+compiler/_*
+# 历史备份（保留在作者工作区，不发布）
+*.pre_*
+*.bak*
+*pre_vbev2
+compiler/legacy/backups/

@@ -281,3 +281,96 @@ python3 flash_dsos.py
 4. 单一版本    每个目录只有一份当前镜像，避免刷错
 5. 自举为终    编译器最终必须用 Ds 写，Python 才能退出
 ```
+
+---
+
+# 补充：2026-11-29 架构现状（自举固定点达成后）
+
+## 一、编译链现状（最重要的变化）
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│ 产品链（100% Ds 工具链）                                     │
+│                                                              │
+│   kernel_nostr.ds ──[T2.bin]──> 内核机器码 30,053 B          │
+│                       ↑                                      │
+│                  自举编译器（Ds 写的，18,662 B）              │
+│                                                              │
+│   build_dsos.py 默认就用 T2 —— 实测把 mini.py 移走仍 BUILD:PASS│
+└─────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────┐
+│ 自举种子（Python，只在需要重生成 T2 时用）                    │
+│                                                              │
+│   compiler/bootstrap/mini.py     （T0，64 位）                │
+│   compiler/bootstrap/mini16.py   （16 位）                    │
+│                                                              │
+│   T0(mini.py) → T1 = mini.py(mcc10.ds)                       │
+│              → T2 = T1(mcc10.ds)                             │
+│              → T3 = T2(mcc10.ds)  → T2 == T3 ✓ 固定点        │
+└─────────────────────────────────────────────────────────────┘
+```
+
+## 二、构建命令
+
+```bash
+# 默认：用 Ds 自举编译器 T2 编内核（30KB）
+python dsos-os/ds/build_dsos.py
+# → sha256 7dd870851759a02bcb94afbb01f2b7c35f047e3f558220498d766515f47445c4
+
+# 回退：用 Python mini.py 编内核（12KB，真机已验证）
+python dsos-os/ds/build_dsos.py --mini-kernel
+# → sha256 8f795ac1ff7bf8785006a3e3a0aaf1c7420fa54436a9000eabe811d1f12af00f
+```
+
+## 三、刷盘（四道安全防线）
+
+```bash
+# 守护会自动校验：BusType=USB、IsSystem=False、IsBoot=False、Size ≥ 镜像
+python dsos-os/ds/flash_dsos.py --image dsos-ds.t2.img --disk 1
+```
+
+任何一条不满足 → 拒绝刷写。**系统盘（NVMe）无论如何都不会被写。**
+
+## 四、验证矩阵
+
+| 套件 | 验证内容 | 结果 |
+|---|---|---|
+| `verify_mini.py` | mini.py 语义（17 用例） | PASS |
+| `verify_mcc10.py` | T1 编译正确性（3 用例） | PASS |
+| `verify_selfhost.py` | **自举固定点 T2 == T3** | PASS ★ |
+| `verify_mbr16.py` | 16 位 MBR/stage2 编码 | PASS |
+| `verify_qemu_boot.py` | QEMU 完整启动 + 横幅 + 无异常 | PASS ★ |
+
+## 五、本次会话修复的 9 类 codegen bug
+
+只有在"编译器编译自己"和"编译器编译大型程序"时才会暴露：
+
+1. 纯编译器模式（`run(24576)` → 0）
+2. `has_cmp` 误判 `>>` 为比较
+3. `>>` 解析顺序 + 操作数顺序
+4. 运算符优先级（kernel.ds 9 处加括号）
+5. 第 3 个参数不保存（`emit_fn`）
+6. 3 参数调用不 `pop rdx`（`emit_call`）
+7. 字符串字面量（代码生成消除 55 个）
+8. `fnaddr` 缺失（加载基址 + 绝对修正表）
+9. `|` 实现成逻辑或（导致屏幕字符恒为 1）
+
+## 六、与 Ds 语言的两个重要约束
+
+```
+1. mcc10 没有运算符优先级 → 喂给它的源码必须完全括号化
+     a + b * c  必须写成  a + (b * c)
+
+2. 字符串字面量不被支持（mcc10）→ 内核源码已改为整数地址
+     "text"  →  (28672 + OFFSET)，由 str_setup() 在启动时写入数据区
+```
+
+## 七、剩余工作
+
+```
+① 真机验证 T2 内核镜像（需有效 U 盘；QEMU 已 PASS）
+② Ds 版 stage2 的 16 位保护模式运行时问题
+   （编码已验证正确，QEMU 上停在标记 '5'，需单步调试工具）
+③ 构建脚本完全 Ds 化
+```

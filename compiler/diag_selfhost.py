@@ -15,7 +15,7 @@ SRC_TEXT = (HERE / "mcc10.ds").read_text(encoding="utf-8")
 T1 = compile_source(SRC_TEXT)
 print(f"T1 = {len(T1)} 字节\n")
 
-HOST, SRCBUF, OUTBUF, LENVAR, STACK = 0x10000, 0x20000, 0x6000, 0x3008, 0x30000
+HOST, SRCBUF, OUTBUF, LENVAR, STACK = 0x10000, 0x200000, 0x100000, 0x3008, 0x30000
 
 
 def t1_len(src: str):

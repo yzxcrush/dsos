@@ -1,3 +1,6 @@
+<!-- 历史文档：这是 2026-11-21 的 P0 交接验收记录（当时的产物是 7001 字节内核）。
+     v1.2 的最新验收矩阵见 docs/VERIFICATION.md。 -->
+
 # P0 交接验收与运行时证据
 
 > 交接包：`D:\下载\交接.zip` → 解压于 `D:\文档\deepseek-harness\default-workspace\交接\交接\`

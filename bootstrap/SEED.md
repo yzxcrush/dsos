@@ -1,3 +1,7 @@
+<!-- v1.2 注：本文件的 seed 方案是历史决策记录。当前自举编译器 T2 已落地
+     （compiler/T2.bin，由 compiler/mcc10.ds 自举生成，固定点见 compiler/verify_selfhost.py），
+     产品内核 51,967 B 即由 T2 编译；仍保留的 Python 步骤是字符串池预处理与冻结引导链生成。 -->
+
 # bootstrap/SEED.md — 一次性 bootstrap seed
 
 > 目标：DsOS 最终只由 **Ds+ 工具链**构建。运行时与发布链**不得**包含 C 或 Python。

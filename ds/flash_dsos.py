@@ -17,12 +17,64 @@ WIPE = 16 * 1024 * 1024          # 先抹 16 MiB
 CHUNK = 1024 * 1024
 
 
+def check_target_disk(disk_no):
+    """每次刷盘前强制校验：目标必须是 USB、非系统盘、非启动盘。"""
+    import json, subprocess
+    ps = ("Get-Disk -Number %d | Select-Object Number,FriendlyName,BusType,"
+          "IsSystem,IsBoot,Size | ConvertTo-Json -Compress" % disk_no)
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                           capture_output=True, text=True, timeout=60)
+    except Exception as e:
+        sys.exit(f"FAIL: 无法查询磁盘信息（{e}）")
+    txt = (r.stdout or "").strip()
+    if not txt:
+        sys.exit(f"FAIL: 磁盘 {disk_no} 不存在或查询失败")
+    try:
+        info = json.loads(txt)
+    except Exception:
+        sys.exit(f"FAIL: 无法解析磁盘信息: {txt[:200]}")
+    bus = str(info.get("BusType", ""))
+    issys = bool(info.get("IsSystem", False))
+    isboot = bool(info.get("IsBoot", False))
+    print(f"守护检查: Disk {disk_no} {info.get('FriendlyName','?')} "
+          f"BusType={bus} IsSystem={issys} IsBoot={isboot}")
+    if bus != "USB":
+        sys.exit(f"FAIL: 目标盘 BusType={bus}，不是 USB —— 拒绝刷写")
+    if issys or isboot:
+        sys.exit("FAIL: 目标是系统盘/启动盘 —— 拒绝刷写")
+    size = int(info.get("Size", 0) or 0)
+    need = IMG.stat().st_size if IMG.exists() else 0
+    print(f"守护检查: 磁盘容量 {size} 字节，镜像 {need} 字节")
+    if size <= 0:
+        sys.exit("FAIL: 磁盘容量为 0（可能是读卡器无介质/未枚举）—— 拒绝刷写")
+    if size < need:
+        sys.exit(f"FAIL: 磁盘容量 {size} < 镜像 {need} —— 拒绝刷写")
+    print("守护检查: PASS（USB、非系统盘、容量足够）")
+
+
 def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--image", default=None,
+                    help="指定镜像文件（默认 dsos-ds.img；可传 dsos-ds.t2.img）")
+    ap.add_argument("--disk", type=int, default=None,
+                    help="目标物理盘号（默认 1；必须确认是 USB 非系统盘）")
+    a = ap.parse_args()
+    global IMG, DISK, DEV
+    if a.image:
+        IMG = pathlib.Path(a.image)
+        if not IMG.is_absolute():
+            IMG = HERE / IMG
+    if a.disk is not None:
+        DISK = a.disk
+        DEV = f"\\\\.\\PhysicalDrive{DISK}"
     data = IMG.read_bytes()
     assert len(data) % 512 == 0, "镜像不是 512 的整数倍"
     assert data[510:512] == b"\x55\xaa", "镜像缺少 0x55AA 引导签名"
     print(f"镜像: {IMG.name}  {len(data)} B  sha256={hashlib.sha256(data).hexdigest()}")
     print(f"目标: {DEV}")
+    check_target_disk(DISK)
 
     def write_all(f, blob, label):
         """分块写入，遇 Windows 短暂锁定（EINVAL/EPERM）就重试。"""

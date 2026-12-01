@@ -17,14 +17,18 @@ from mini import compile_source
 HERE = pathlib.Path(__file__).resolve().parent
 SRC = (HERE / "mcc10.ds").read_bytes()
 print(f"mcc10.ds 源码: {len(SRC)} 字节")
+SRC_CAP = 0x200000          # 源码缓冲 0x200000..0x3FFFFF（2 MiB）
+if len(SRC) >= SRC_CAP:
+    print(f"FAIL: mcc10.ds {len(SRC)} B >= 源码缓冲容量 {SRC_CAP} B")
+    sys.exit(2)
 
 # T0：Python 编译器
 T1 = compile_source(SRC.decode("utf-8"))
 print(f"T1 = T0(mcc10.ds): {len(T1)} 字节")
 
 HOST = 0x10000      # 编译器自身入口
-SRCBUF = 0x20000    # 源码缓冲（mcc10 约定）
-OUTBUF = 0x6000     # 生成代码缓冲（mcc10 约定）
+SRCBUF = 0x200000    # 源码缓冲（mcc10 约定）
+OUTBUF = 0x100000   # 生成代码缓冲（mcc10 约定，2026-11-29 从 0x6000 上移）
 LENVAR = 0x3008     # 生成长度变量
 STACK = 0x800000
 
@@ -39,7 +43,7 @@ def compile_with(compiler, label):
     uc.reg_write(UC_X86_REG_RSP, STACK)
     uc.reg_write(UC_X86_REG_RBP, STACK)
     uc.reg_write(UC_X86_REG_RIP, HOST)
-    st = {"halt": None, "syscall": None}
+    st = {"halt": None, "syscall": None, "overflow": False}
 
     def on_code(u, addr, size, ud):
         # 生成代码入口：停住，不要执行它（否则会递归编译）
@@ -53,7 +57,8 @@ def compile_with(compiler, label):
             u.emu_stop()
 
     def on_wr(u, access, addr, size, value, ud):
-        if addr == 0x3008 and value > 80000:
+        # 0x3008 = 产生长度变量；超过 192KiB（0x30000=196608）即视为缓冲溢出
+        if addr == 0x3008 and value > 196608:
             st["overflow"] = True
             u.emu_stop()
 
@@ -66,9 +71,15 @@ def compile_with(compiler, label):
     except UcError as e:
         err = e
     n = int.from_bytes(bytes(uc.mem_read(LENVAR, 4)), "little")
-    out = bytes(uc.mem_read(OUTBUF, n)) if 0 < n <= 0x40000 else b""
+    out = bytes(uc.mem_read(OUTBUF, n)) if 0 < n <= 0x30000 else b""
     if st.get("overflow"):
-        print(f"  {label}: !! 输出超 80000，已强制停止（pos={int.from_bytes(bytes(uc.mem_read(0x3000,4)),'little')}）")
+        print(f"  {label}: !! 输出超 192KiB，已强制停止（pos={int.from_bytes(bytes(uc.mem_read(0x3000,4)),'little')}）")
+        return b""
+    # 显式超容量报错（mcc10 sys_exit(1201)）不能被当成"编译成功"
+    if st["syscall"] not in (0, None):
+        print(f"  {label}: FAIL 编译器异常退出 exit={st['syscall']}"
+              f"（1201 = 源码超出 2 MiB 源码缓冲容量）")
+        return b""
     print(f"  {label}: 生成 {n} 字节  stop={'outbuf' if st['halt'] else st['syscall']}  err={err}")
     return out
 

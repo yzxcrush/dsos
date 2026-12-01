@@ -20,9 +20,14 @@
 
 // ---------- VGA ----------
 fn vga_put2(row: i32, col: i32, cp: i32) -> i32 {
-    let base = 753664 + row * 160 + col * 2
+    let base = 753664 + (row * 160) + (col * 2)
     store8(base, cp & 255)
     store8(base + 1, (cp >> 8) & 255)
+    // 文本影子（0x1E000）：VBE LFB 模式下 0xB8000 读不可靠，GUI 退回文本时靠它重绘
+    let sb = 122880 + (((row * 80) + col) * 2)
+    store8(sb, cp & 255)
+    store8(sb + 1, (cp >> 8) & 255)
+    if load32(23040) == 1 { con_cell(row, col, cp) }
     return 0
 }
 
@@ -31,11 +36,54 @@ fn vga_put(row: i32, col: i32, ch: i32) -> i32 {
 }
 
 fn clear() -> i32 {
+    // 注意：gfx_rect 的 p 里宽只有 10 位 → 1024 宽会变成 0，必须分左右两半清
+    if load32(23040) == 1 {
+        let chh = load32(23052)
+        let chalf = load32(23048) >> 1
+        gfx_rect(0, 0, chalf + (chh * 1024))
+        gfx_rect(chalf, 0, ((load32(23048) - chalf) + (chh * 1024)))
+    }
     let i = 0
     while i < 2000 {
-        store8(753664 + i * 2, 32)
-        store8(753664 + i * 2 + 1, 7)
+        store8(753664 + (i * 2), 32)
+        store8(753664 + (i * 2) + 1, 7)
         i = i + 1
+    }
+    con_shadow_clear()
+    return 0
+}
+
+// 文本影子 80x25（0x1E000，4000 B）
+fn con_shadow_clear() -> i32 {
+    let i = 0
+    while i < 2000 {
+        store8(122880 + (i * 2), 32)
+        store8(122880 + (i * 2) + 1, 7)
+        i = i + 1
+    }
+    return 0
+}
+
+// 日志区上滚（4..19 行）：影子跟着滚，最后清空第 19 行
+fn con_shadow_scroll() -> i32 {
+    let r = 4
+    while r < 19 {
+        let c = 0
+        while c < 80 {
+            let src = 122880 + ((((r + 1) * 80) + c) * 2)
+            let dst = 122880 + (((r * 80) + c) * 2)
+            store8(dst, load8(src))
+            store8(dst + 1, load8(src + 1))
+            c = c + 1
+        }
+        r = r + 1
+    }
+    let c2 = 0
+    while c2 < 80 {
+        let d2 = 122880 + (((19 * 80) + c2) * 2)
+        store8(d2, 32)
+        store8(d2 + 1, 7)
+        c2 = c2 + 1
     }
     return 0
 }
@@ -70,7 +118,7 @@ fn hexc(n: i32) -> i32 {
 // 0x4000 起 60 槽 × 64 字节；0x4F00 存已写入的条数
 fn logstore(s: *u8) -> i32 {
     let n = load32(20224)
-    let base = 16384 + (n & 63) * 64
+    let base = 16384 + ((n & 63) * 64)
     let i = 0
     let c = 1
     while c != 0 {
@@ -112,20 +160,42 @@ fn scroll_log() -> i32 {
     while r < 19 {
         let c = 0
         while c < 80 {
-            let src = 753664 + ((r + 1) * 80 + c) * 2
-            let dst = 753664 + (r * 80 + c) * 2
+            let src = 753664 + (((r + 1) * 80 + c) * 2)
+            let dst = 753664 + ((r * 80 + c) * 2)
             store8(dst, load8(src))
             store8(dst + 1, load8(src + 1))
             c = c + 1
         }
         r = r + 1
     }
+    if load32(23040) == 1 {
+        let fb = load32(23044)
+        let pitch = load32(23056)
+        let rr = 0
+        while rr < 15 {
+            let srcp = fb + (((5 + rr) * 16) * pitch)
+            let dstp = fb + (((4 + rr) * 16) * pitch)
+            let n = pitch * 4
+            let k = 0
+            while k < n {
+                store32(dstp, load32(srcp))
+                srcp = srcp + 4
+                dstp = dstp + 4
+                k = k + 1
+            }
+            rr = rr + 1
+        }
+    }
+    con_shadow_scroll()
     clear_row(19)
     return 0
 }
 
 fn log(row: i32, s: *u8) -> i32 {
     logstore(s)
+    serial_write(s)                // 双路输出：COM1
+    serial_put(13)                 // CRLF（串口终端需要）
+    serial_put(10)
     if row > 19 {
         scroll_log()
         row = 19
@@ -175,7 +245,51 @@ fn status_bar() -> i32 {
         vga_put2(24, c, 32 | 28672)
         c = c + 1
     }
-    puts_at(24, 1, "DsOS v1.1 | help log shutdown off irq | ESC = halt")
+    puts_at(24, 1, "DsOS v1.1 | help log gui off | ESC=halt")
+    return 0
+}
+
+// ---------- COM1 串口调试输出（0x3F8，115200 8N1）----------
+// 状态：0x5FB0 serial_on（1=log() 同时写 COM1，默认开）
+// 用途：真机调试时接串口线看日志，不用靠拍照；QEMU 用 -serial file:serial.log。
+// 注意：等待 THR-empty 的循环必须有上界 —— unicorn 里 0x3FD 恒为 0，不能让内核卡死。
+fn serial_put(ch: i32) -> i32 {
+    if load32(24496) == 0 { return 0 }
+    let i = 0
+    while i < 128 {
+        let ls = in8(1021) & 32
+        if ls != 0 {
+            i = 128
+        } else {
+            i = i + 1
+        }
+    }
+    out8(1016, ch)
+    return 0
+}
+
+fn serial_write(s: *u8) -> i32 {
+    if load32(24496) == 0 { return 0 }
+    let i = 0
+    let c = 1
+    while c != 0 {
+        c = load8(s + i)
+        if c == 0 { return 0 }
+        serial_put(c)
+        i = i + 1
+    }
+    return 0
+}
+
+fn serial_init() -> i32 {
+    out8(1017, 0)           // 0x3F9 IER = 0（关中断）
+    out8(1019, 128)         // 0x3FB LCR: DLAB=1
+    out8(1016, 1)           // 0x3F8 DLL = 1 → 115200
+    out8(1017, 0)           // 0x3F9 DLM = 0
+    out8(1019, 3)           // LCR: 8N1
+    out8(1018, 199)         // 0x3FA FCR = 0xC7（FIFO 开 + 清）
+    out8(1020, 11)          // 0x3FC MCR = 0x0B（DTR/RTS/OUT2）
+    store32(24496, 1)       // serial_on = 1
     return 0
 }
 
@@ -201,19 +315,22 @@ fn sc2ascii(sc: i32) -> i32 {
     if sc == 16 { return 113 }          // q  irq
     if sc == 30 { return 97 }           // a  savelog
     if sc == 47 { return 118 }          // v  savelog
+    if sc == 37 { return 107 }          // k  tasks / kbd
+    if sc == 50 { return 109 }          // m  memtest
+    if sc == 4 { return 51 }            // 3  ring3
     if sc == 57 { return 32 }           // 空格
     return 0
 }
 
 // ---------- ACPI S5 关机 ----------
 fn is_rsdp(a: i32) -> i32 {
-    if load32(a) != 541348690 { return 0 }         // "RSD "
-    if load32(a + 4) != 542266448 { return 0 }     // "PTR "
+    if load32(a) != 541348690 { return 0 }         // RSD
+    if load32(a + 4) != 542266448 { return 0 }     // PTR
     return 1
 }
 
 fn is_facp(a: i32) -> i32 {
-    if load32(a) != 1346584902 { return 0 }        // "FACP"
+    if load32(a) != 1346584902 { return 0 }        // FACP
     return 1
 }
 
@@ -231,11 +348,14 @@ fn find_fadt() -> i32 {
     if r == 0 { return 0 }
     let rsdt = load32(r + 16)
     if rsdt == 0 { return 0 }
+    if rsdt > 2097151 { return 0 }          // 本内核页表只映射低 2MB，越界指针不追
     let n = (load32(rsdt + 4) - 36) >> 2
     let i = 0
     while i < n {
-        let p = load32(rsdt + 36 + i * 4)
-        if is_facp(p) == 1 { return p }
+        let p = load32(rsdt + 36 + (i * 4))
+        if p < 2097152 {
+            if is_facp(p) == 1 { return p }
+        }
         i = i + 1
     }
     return 0
@@ -256,7 +376,7 @@ fn shutdown() -> i32 {
 // IDT 位于 0x5000（256 项 × 16 字节，只填 0..31 号异常）
 // IDTR 描述符位于 0x4F20（limit u16 + base u64）
 fn idt_set(vec: i32, off: i32, cs: i32) -> i32 {
-    let base = 20480 + vec * 16
+    let base = 20480 + (vec * 16)
     store16(base, off & 65535)               // offset[15:0]
     store16(base + 2, cs)                    // selector
     store8(base + 4, 0)                      // IST
@@ -279,6 +399,8 @@ fn exc_name(v: i32) -> *u8 {
 }
 
 fn exc_common(vec: i32) -> i32 {
+    store32(23076, 0)                   // 绘制目标退回显存
+    gfx_clipfull()
     let c = 0
     while c < 80 {
         vga_put2(22, c, 32 | 28672)
@@ -286,7 +408,7 @@ fn exc_common(vec: i32) -> i32 {
     }
     puts_at(22, 1, "*** EXCEPTION ***")
     puts_at(23, 1, exc_name(vec))
-    logstore("[exc] exception caught -> halted")
+    logstore("[exc] caught -> halted")
     halt()
     return 0
 }
@@ -300,10 +422,40 @@ fn exc_14() -> i32 { return exc_common(14) }
 fn exc_other() -> i32 { return exc_common(99) }
 
 // ---------- 时钟中断（IRQ0 / vector 0x20） ----------
+fn kbd_irq() -> i32 {
+    push_all()
+    let b = in8(96)
+    store32(23552, b)                       // 0x5C00 最后扫描码
+    store32(23556, load32(23556) + 1)       // 0x5C04 IRQ 计数
+    if load32(23584) != 0 {                 // GUI 模式：投递给主循环
+        if load32(23652) == 0 {
+            store32(23656, b)
+            store32(23652, 1)
+        }
+    }
+    out8(32, 32)                            // EOI 主片
+    pop_all()
+    irq_return()
+    return 0
+}
+
 fn timer_irq() -> i32 {
     push_all()
     store32(20232, load32(20232) + 1)      // 0x4F08 节拍计数
-    out8(32, 32)                            // EOI -> 主片
+    if load32(24320) != 0 {                 // 调度器开：抢占式 round-robin
+        let n = load32(24324)
+        let cur = load32(24328)
+        let nx = cur + 1
+        if nx >= n { nx = 0 }
+        store32(24328, nx)
+        store32(24336, 24384 + (cur * 24))  // 当前任务结构
+        store32(24340, 24384 + (nx * 24))   // 下一任务结构
+        store32(24332, load32(24332) + 1)   // 切换计数
+        out8(32, 32)                        // 先 EOI 再切走（不能让时钟被阻塞）
+        run(load32(24352))                  // 保存当前 rsp → 恢复下一任务 rsp
+    } else {
+        out8(32, 32)                        // EOI -> 主片
+    }
     pop_all()
     irq_return()                            // mov rsp,rbp; pop rbp; iretq
     return 0
@@ -332,20 +484,3010 @@ fn pit_init() -> i32 {
     return 0
 }
 
+// ---------- 内核堆：free-list 分配器（first-fit + 相邻合并）----------
+// 块头 16 B：[size(4) | free(4) | prev(4) | next(4)]
+//   size  = 载荷字节数（8 字节对齐）；free=1 表示空闲；prev/next 是空闲链表指针
+// 状态：0x5B00 base / 0x5B04 brk（bump 指针，向上扩展用）/ 0x5B08 used
+//       0x5B0C allocs / 0x5B10 heap_end / 0x5B14 free_head
+//       0x5B18 free_bytes / 0x5B1C free_blocks（碎片数）
+fn heap_init() -> i32 {
+    // 堆区随视频路径变：
+    //   VBE 640x480x32 的后台缓冲 1.2 MB，必须落在 2MB 恒等映射之外（避开
+    //   0xA0000-0xFFFFF 的 VGA/ROM 空洞与内核栈 0x70000）→ 用 4 MiB 起，
+    //   该区由带 VBE 的 stage2 额外映射（2..16 MB 2MB 页）→ 上限 16 MiB。
+    //   回退 mode 13h 的后台缓冲只有 64 KB → 用 0x20000，上限 0x9E000（避开 VGA 洞）。
+    let hb = 4194304
+    let he = 16777216
+    if load32(23040) != 1 { hb = 131072 }
+    if load32(23040) != 1 { he = 647168 }
+    store32(23296, hb)                      // 0x5B00 = 堆基址
+    store32(23300, hb)                      // 0x5B04 = brk
+    store32(23304, 0)                       // 0x5B08 = 已用载荷字节
+    store32(23308, 0)                       // 0x5B0C = 分配次数
+    store32(23312, he)                      // 0x5B10 = 堆上限
+    store32(23316, 0)                       // 0x5B14 = 空闲链表头
+    store32(23320, 0)                       // 0x5B18 = 空闲字节
+    store32(23324, 0)                       // 0x5B1C = 空闲块数（碎片数）
+    return 0
+}
+
+fn fl_add(h: i32) -> i32 {
+    let head = load32(23316)
+    store32(h + 8, 0)                       // prev = 0
+    store32(h + 12, head)                   // next = 旧头
+    if head != 0 { store32(head + 8, h) }
+    store32(23316, h)
+    store32(23324, load32(23324) + 1)
+    return 0
+}
+
+fn fl_remove(h: i32) -> i32 {
+    let pv = load32(h + 8)
+    let nx = load32(h + 12)
+    if pv != 0 { store32(pv + 12, nx) } else { store32(23316, nx) }
+    if nx != 0 { store32(nx + 8, pv) }
+    store32(h + 8, 0)
+    store32(h + 12, 0)
+    store32(23324, load32(23324) - 1)
+    return 0
+}
+
+fn kmalloc(n: i32) -> i32 {
+    let need = (n + 7) - ((n + 7) & 7)
+    if need < 8 { need = 8 }
+    let h = load32(23316)
+    let got = 0
+    let i = 0
+    while (h != 0) && (i < 4096) {
+        if load32(h) >= need {
+            let rest = (load32(h) - need) - 16
+            if rest >= 8 {
+                // 切分：后半段成为新的空闲块，占据原块在空闲链表中的位置
+                let nb = (h + 16) + need
+                store32(nb, rest)
+                store32(nb + 4, 1)
+                store32(nb + 8, load32(h + 8))
+                store32(nb + 12, load32(h + 12))
+                let pv = load32(h + 8)
+                let nx = load32(h + 12)
+                if pv != 0 { store32(pv + 12, nb) } else { store32(23316, nb) }
+                if nx != 0 { store32(nx + 8, nb) }
+                store32(h, need)
+                store32(h + 4, 0)
+                store32(23320, load32(23320) - ((need + 16)))
+            } else {
+                // 整块给出：从空闲链表摘除
+                let pv = load32(h + 8)
+                let nx = load32(h + 12)
+                if pv != 0 { store32(pv + 12, nx) } else { store32(23316, nx) }
+                if nx != 0 { store32(nx + 8, pv) }
+                store32(h + 4, 0)
+                store32(23320, load32(23320) - load32(h))
+                store32(23324, load32(23324) - 1)
+            }
+            store32(23304, load32(23304) + load32(h))
+            store32(23308, load32(23308) + 1)
+            got = h + 16
+            h = 0
+        } else {
+            h = load32(h + 12)
+            i = i + 1
+        }
+    }
+    if got == 0 {
+        // 空闲链表里没有合适的块：从 brk 向上扩展
+        let brk = load32(23300)
+        if ((brk + 16) + need) <= load32(23312) {
+            store32(brk, need)
+            store32(brk + 4, 0)
+            store32(brk + 8, 0)
+            store32(brk + 12, 0)
+            store32(23300, (brk + 16) + need)
+            store32(23304, load32(23304) + need)
+            store32(23308, load32(23308) + 1)
+            got = brk + 16
+        }
+    }
+    return got
+}
+
+fn kfree(p: i32) -> i32 {
+    if p == 0 { return 0 }
+    let hdr = p - 16
+    if hdr < load32(23296) { return 0 }      // 非法指针（低于堆基址）
+    if hdr >= load32(23300) { return 0 }     // 非法指针（高于 brk）
+    if load32(hdr + 4) != 0 { return 0 }     // 重复释放
+    store32(hdr + 4, 1)
+    store32(23304, load32(23304) - load32(hdr))
+    store32(23320, load32(23320) + load32(hdr))
+    // 1) 向后合并相邻空闲块（物理地址连续）
+    let nxt = (hdr + 16) + load32(hdr)
+    let stop = 0
+    let i = 0
+    while (stop == 0) && (i < 4096) {
+        if nxt < load32(23300) {
+            if load32(nxt + 4) == 1 {
+                fl_remove(nxt)
+                store32(23320, load32(23320) + 16)
+                store32(hdr, (load32(hdr) + 16) + load32(nxt))
+                nxt = (hdr + 16) + load32(hdr)
+            } else {
+                stop = 1
+            }
+        } else {
+            stop = 1
+        }
+        i = i + 1
+    }
+    // 2) 向前合并（扫描物理前驱，最多一次；已合并过的块不会再变）
+    let pre = 0
+    let q = load32(23296)
+    let guard = 0
+    while (q < hdr) && (guard < 4096) {
+        pre = q
+        q = (q + 16) + load32(q)
+        guard = guard + 1
+    }
+    if q == hdr {
+        if pre != 0 {
+            if load32(pre + 4) == 1 {
+                fl_remove(pre)
+                store32(23320, load32(23320) + 16)
+                store32(pre, (load32(pre) + 16) + load32(hdr))
+                hdr = pre
+            }
+        }
+    }
+    fl_add(hdr)
+    return 1
+}
+
+fn puthex32(row: i32, col: i32, v: i32) -> i32 {
+    vga_put(row, col, hexc((v >> 28) & 15))
+    vga_put(row, col + 1, hexc((v >> 24) & 15))
+    vga_put(row, col + 2, hexc((v >> 20) & 15))
+    vga_put(row, col + 3, hexc((v >> 16) & 15))
+    vga_put(row, col + 4, hexc((v >> 12) & 15))
+    vga_put(row, col + 5, hexc((v >> 8) & 15))
+    vga_put(row, col + 6, hexc((v >> 4) & 15))
+    vga_put(row, col + 7, hexc(v & 15))
+    return 0
+}
+
+fn mem_report() -> i32 {
+    puts_at(3, 0, "---- kernel heap free-list ----")
+    puts_at(4, 0, "base   ")
+    puthex32(4, 7, load32(23296))
+    puts_at(5, 0, "brk    ")
+    puthex32(5, 7, load32(23300))
+    puts_at(6, 0, "used   ")
+    puthex32(6, 7, load32(23304))
+    puts_at(7, 0, "free   ")
+    puthex32(7, 7, load32(23320))
+    puts_at(8, 0, "blocks ")
+    puthex32(8, 7, load32(23324))
+    puts_at(9, 0, "allocs ")
+    puthex32(9, 7, load32(23308))
+    puts_at(10, 0, "end    ")
+    puthex32(10, 7, load32(23312))
+    return 0
+}
+
+// ---------- kfree 自检（memtest 命令）：分配/释放/复用/合并 ----------
+// 结果写到 0x5300 区（IDT 之后）：
+//   0x5300..0x5327 live[10] 指针
+//   0x5328..0x533B new[5]  指针
+//   0x5340 重叠数 / 0x5344 复用数 / 0x5348 合并成功 / 0x534C 释放后 used
+fn run_memtest() -> i32 {
+    let i = 0
+    while i < 10 {
+        store32(21248 + (i * 4), kmalloc(64))
+        i = i + 1
+    }
+    i = 1
+    while i < 10 {
+        kfree(load32(21248 + (i * 4)))
+        i = i + 2
+    }
+    let reused = 0
+    i = 0
+    while i < 5 {
+        let q = kmalloc(64)
+        store32(21288 + (i * 4), q)
+        let k = 1
+        while k < 10 {
+            if q == load32(21248 + (k * 4)) { reused = reused + 1 }
+            k = k + 2
+        }
+        i = i + 1
+    }
+    // 重叠检查：活块 = 偶数槽 0,2,4,6,8 + 新分配的 5 块
+    let ov = 0
+    let a = 0
+    while a < 10 {
+        let pa = 0
+        if a < 5 { pa = load32(21248 + ((a * 2) * 4)) } else { pa = load32(21288 + ((a - 5) * 4)) }
+        let b = a + 1
+        while b < 10 {
+            let pb = 0
+            if b < 5 { pb = load32(21248 + ((b * 2) * 4)) } else { pb = load32(21288 + ((b - 5) * 4)) }
+            if pa < (pb + 64) {
+                if pb < (pa + 64) { ov = ov + 1 }
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    // 全部释放后再要 512B：只有合并生效才拿得到（原空洞都是 64B）
+    a = 0
+    while a < 10 {
+        let pp = 0
+        if a < 5 { pp = load32(21248 + ((a * 2) * 4)) } else { pp = load32(21288 + ((a - 5) * 4)) }
+        kfree(pp)
+        a = a + 1
+    }
+    let big = kmalloc(512)
+    let merged = 0
+    if big != 0 { merged = 1 }
+    kfree(big)
+    store32(21312, ov)
+    store32(21316, reused)
+    store32(21320, merged)
+    store32(21324, load32(23304))
+    return 0
+}
+
+// ---------- ATA PIO 磁盘驱动（主 IDE 通道 0x1F0..0x1F7）----------
+// 只有 in8/out8 内建、没有 16 位端口读 → 用运行时生成的 27 字节机器码桩完成
+// 256 次 16 位 PIO 读（ATA 数据口必须按 16 位读）：
+//   0x5900: mov ecx,0x100; mov dx,0x1F0; mov edi,<buf>;
+//           in ax,dx（必须带 0x66 前缀！64 位模式下 ED 默认是 in eax,dx，会一次吃掉 2 个字）;
+//           mov [rdi],ax; add rdi,2; dec ecx; jnz loop; ret
+fn ata_stub_init() -> i32 {
+    store8(22784, 185)          // B9: mov ecx, imm32
+    store8(22785, 0)            // 0x100 = 256 字
+    store8(22786, 1)
+    store8(22787, 0)
+    store8(22788, 0)
+    store8(22789, 102)          // 66: 操作数大小前缀
+    store8(22790, 186)          // BA: mov dx, imm16
+    store8(22791, 240)          // 0xF0
+    store8(22792, 1)            // → dx = 0x01F0
+    store8(22793, 191)          // BF: mov edi, imm32（buf，运行时改写）
+    store8(22794, 0)
+    store8(22795, 0)
+    store8(22796, 0)
+    store8(22797, 0)
+    store8(22798, 102)          // 66
+    store8(22799, 237)          // ED: in ax, dx（16 位）
+    store8(22800, 102)          // 66
+    store8(22801, 137)          // 89
+    store8(22802, 7)            // 07: mov [rdi], ax
+    store8(22803, 72)           // 48
+    store8(22804, 131)          // 83
+    store8(22805, 199)          // C7
+    store8(22806, 2)            // add rdi, 2
+    store8(22807, 255)          // FF
+    store8(22808, 201)          // C9: dec ecx
+    store8(22809, 117)          // 75: jnz
+    store8(22810, 243)          // -13 → loop
+    store8(22811, 195)          // C3: ret
+    return 0
+}
+
+// 状态：0x5F90 present / 0x5F94 read_ok / 0x5F98 sig16 / 0x5F9C buf
+fn ata_init() -> i32 {
+    ata_stub_init()
+    store32(24464, 0)
+    store32(24468, 0)
+    store32(24472, 0)
+    store32(24476, 0)
+    out8(502, 160)                  // 0x1F6 = 0xA0：选主设备
+    let i = 0
+    while i < 100000 {              // 等 BSY 清（有上界，unicorn 不卡死）
+        let st = in8(503)
+        let bsy = st & 128
+        if bsy == 0 {
+            i = 100000
+        } else {
+            i = i + 1
+        }
+    }
+    let s1 = in8(503)               // 400ns 延迟 = 连读 4 次状态
+    let s2 = in8(503)
+    let s3 = in8(503)
+    let s4 = in8(503)
+    let drdy = s4 & 64
+    if drdy != 0 { store32(24464, 1) }
+    return 0
+}
+
+// 读一个 512B 扇区到 buf：28 位 LBA，PIO，成功返回 1
+fn ata_read_sector(lba: i32, buf: i32) -> i32 {
+    if load32(24464) == 0 { return 0 }
+    out8(502, 160)                  // 主设备
+    out8(498, 1)                    // 扇区数 = 1
+    out8(499, lba & 255)
+    out8(500, (lba >> 8) & 255)
+    out8(501, (lba >> 16) & 255)
+    out8(502, 224 | ((lba >> 24) & 15))   // 0xE0 | LBA24..27
+    out8(503, 32)                   // READ SECTORS (0x20)
+    let i = 0
+    let ok = 0
+    while i < 200000 {              // 等 DRQ（有上界）
+        let st = in8(503)
+        let bsy = st & 128
+        let err = st & 1
+        let drq = st & 8
+        if bsy == 0 {
+            if err != 0 {
+                i = 200000
+            } else {
+                if drq != 0 {
+                    ok = 1
+                    i = 200000
+                } else {
+                    i = i + 1
+                }
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    if ok == 0 { return 0 }
+    store32(22794, buf)             // 改写机器码桩里的 buf 立即数
+    run(22784)                      // 256 次 in ax,dx -> buf
+    return 1
+}
+
+fn disk_report(row: i32) -> i32 {
+    ata_init()
+    let present = load32(24464)
+    row = log(row, "[disk] ATA PIO primary master probe")
+    if present == 0 {
+        row = log(row, "[disk] no ATA device")
+        return row
+    }
+    let buf = kmalloc(512)
+    store32(24476, buf)
+    let ok = ata_read_sector(0, buf)
+    store32(24468, ok)
+    if ok == 0 {
+        row = log(row, "[disk] LBA0 read failed")
+        return row
+    }
+    let sig = load16(buf + 510)
+    store32(24472, sig)
+    if sig == 43605 {
+        row = log(row, "[disk] LBA0 read ok, MBR sig 0xAA55")
+    } else {
+        row = log(row, "[disk] LBA0 read, sig != 0xAA55")
+    }
+    return row
+}
+
+
+// ---------- 用户态 ring3 + int 0x80 系统调用（单页表弱隔离）----------
+// mcc10(T2) 只支持有限内建（无 lgdt/ltr/iretq/写 cr3）→ 这些指令全部用运行时
+// 生成的机器码桩（store8 写字节 + run(addr) 调用）。
+//  0x5920 ltr_stub : mov ax,0x30; ltr ax; ret
+//  0x5928 gdt_flush: lgdt [GDTR]; mov rax,cr3; mov cr3,rax（兼 TLB flush）; ret
+//  0x5940 enter    : push rbp; mov [krsp],rsp; mov esp,<frame>; iretq
+//  0x5960 syscall  : IDT[0x80] 入口（DPL=3 门），eax=调用号:
+//                    1=sys_write(ebx=串口字符串), 2=sys_exit, 3=sys_kmalloc(ebx=size), 4=sys_yield
+//  0x59F0 cont     : pop rbp; ret（sys_exit 补 frame 回到 ring0 的落点）
+// GDT 0x4F40（7 项）/ GDTR 0x4F2C / TSS 0x4F80（RSP0=0x20000，无 IO 位图）
+// ring3 代码 0x60000 / 消息 0x60600 / 用户栈顶 0x64000 / iretq 帧 0x1FFD8
+// 页表：0..2MB 恒等映射加 U/S 位（单页表，弱隔离；ring3 与内核共用地址空间）
+fn gdt_entry(i: i32, lo: i32, hi: i32) -> i32 {
+    store32(20288 + (i * 8), lo)
+    store32((20288 + (i * 8)) + 4, hi)
+    return 0
+}
+
+fn idt_set_user(vec: i32, off: i32, cs: i32) -> i32 {
+    let base = 20480 + (vec * 16)
+    store16(base, off & 65535)
+    store16(base + 2, cs)
+    store8(base + 4, 0)
+    store8(base + 5, 238)               // 0xEE: P=1 DPL=3 64 位中断门
+    store16(base + 6, (off >> 16) & 65535)
+    store32(base + 12, 0)
+    return 0
+}
+
+fn ring3_stubs() -> i32 {
+    store8(22816, 102)   // ltr stub
+    store8(22817, 184)
+    store8(22818, 48)
+    store8(22819, 0)
+    store8(22820, 15)
+    store8(22821, 0)
+    store8(22822, 216)
+    store8(22823, 195)
+    store8(22824, 15)   // lgdt + cr3 flush stub
+    store8(22825, 1)
+    store8(22826, 20)
+    store8(22827, 37)
+    store8(22828, 44)
+    store8(22829, 79)
+    store8(22830, 0)
+    store8(22831, 0)
+    store8(22832, 15)
+    store8(22833, 32)
+    store8(22834, 216)
+    store8(22835, 15)
+    store8(22836, 34)
+    store8(22837, 216)
+    store8(22838, 195)
+    store8(22848, 85)   // enter ring3 stub
+    store8(22849, 72)
+    store8(22850, 137)
+    store8(22851, 36)
+    store8(22852, 37)
+    store8(22853, 160)
+    store8(22854, 83)
+    store8(22855, 0)
+    store8(22856, 0)
+    store8(22857, 188)
+    store8(22858, 216)
+    store8(22859, 255)
+    store8(22860, 1)
+    store8(22861, 0)
+    store8(22862, 72)
+    store8(22863, 207)
+    store8(22880, 139)   // int 0x80 syscall stub
+    store8(22881, 12)
+    store8(22882, 37)
+    store8(22883, 224)
+    store8(22884, 255)
+    store8(22885, 1)
+    store8(22886, 0)
+    store8(22887, 137)
+    store8(22888, 12)
+    store8(22889, 37)
+    store8(22890, 168)
+    store8(22891, 83)
+    store8(22892, 0)
+    store8(22893, 0)
+    store8(22894, 255)
+    store8(22895, 5)
+    store8(22896, 172)
+    store8(22897, 83)
+    store8(22898, 0)
+    store8(22899, 0)
+    store8(22900, 131)
+    store8(22901, 248)
+    store8(22902, 1)
+    store8(22903, 116)
+    store8(22904, 12)
+    store8(22905, 131)
+    store8(22906, 248)
+    store8(22907, 2)
+    store8(22908, 116)
+    store8(22909, 18)
+    store8(22910, 131)
+    store8(22911, 248)
+    store8(22912, 3)
+    store8(22913, 116)
+    store8(22914, 73)
+    store8(22915, 72)
+    store8(22916, 207)
+    store8(22917, 137)
+    store8(22918, 223)
+    store8(22919, 184)
+    store8(22920, 0)
+    store8(22921, 0)
+    store8(22922, 0)
+    store8(22923, 0)
+    store8(22924, 255)
+    store8(22925, 208)
+    store8(22926, 72)
+    store8(22927, 207)
+    store8(22928, 199)
+    store8(22929, 4)
+    store8(22930, 37)
+    store8(22931, 216)
+    store8(22932, 255)
+    store8(22933, 1)
+    store8(22934, 0)
+    store8(22935, 240)
+    store8(22936, 89)
+    store8(22937, 0)
+    store8(22938, 0)
+    store8(22939, 199)
+    store8(22940, 4)
+    store8(22941, 37)
+    store8(22942, 224)
+    store8(22943, 255)
+    store8(22944, 1)
+    store8(22945, 0)
+    store8(22946, 24)
+    store8(22947, 0)
+    store8(22948, 0)
+    store8(22949, 0)
+    store8(22950, 199)
+    store8(22951, 4)
+    store8(22952, 37)
+    store8(22953, 232)
+    store8(22954, 255)
+    store8(22955, 1)
+    store8(22956, 0)
+    store8(22957, 2)
+    store8(22958, 0)
+    store8(22959, 0)
+    store8(22960, 0)
+    store8(22961, 139)
+    store8(22962, 4)
+    store8(22963, 37)
+    store8(22964, 160)
+    store8(22965, 83)
+    store8(22966, 0)
+    store8(22967, 0)
+    store8(22968, 137)
+    store8(22969, 4)
+    store8(22970, 37)
+    store8(22971, 240)
+    store8(22972, 255)
+    store8(22973, 1)
+    store8(22974, 0)
+    store8(22975, 199)
+    store8(22976, 4)
+    store8(22977, 37)
+    store8(22978, 248)
+    store8(22979, 255)
+    store8(22980, 1)
+    store8(22981, 0)
+    store8(22982, 16)
+    store8(22983, 0)
+    store8(22984, 0)
+    store8(22985, 0)
+    store8(22986, 72)
+    store8(22987, 207)
+    store8(22988, 137)
+    store8(22989, 223)
+    store8(22990, 184)
+    store8(22991, 0)
+    store8(22992, 0)
+    store8(22993, 0)
+    store8(22994, 0)
+    store8(22995, 255)
+    store8(22996, 208)
+    store8(22997, 72)
+    store8(22998, 207)
+    store8(23024, 93)   // ring0 continuation
+    store8(23025, 195)
+    // flush stub @0x5937: mov rax,cr3; mov cr3,rax（TLB flush）; ret
+    // 运行时补丁：sys_write -> serial_write、sys_kmalloc -> kmalloc
+    store32(22920, fnaddr(serial_write))
+    store32(22991, fnaddr(kmalloc))
+    store8(22839, 15)
+    store8(22840, 32)
+    store8(22841, 216)
+    store8(22842, 15)
+    store8(22843, 34)
+    store8(22844, 216)
+    store8(22845, 195)
+    return 0
+}
+
+fn ring3_setup() -> i32 {
+    // 0) 先生成全部机器码桩（lgdt/ltr/enter/TLB flush 都要用，必须先就位）
+    ring3_stubs()
+    // 1) IDT 扩到 129 项，装 DPL=3 的 int 0x80 门（不依赖新 GDT）
+    store16(20256, 2063)                // limit = 129*16-1
+    lidt(20256)
+    idt_set_user(128, 22880, 24)        // 0x18 内核代码段
+    // 2) ring3 用户代码 + 消息（0x60000/0x60600/0x60A40）
+    store8(393216, 184) store8(393217, 1) store8(393218, 0) store8(393219, 0) store8(393220, 0)
+    store8(393221, 187) store8(393222, 0) store8(393223, 6) store8(393224, 6) store8(393225, 0)
+    store8(393226, 185) store8(393227, 35) store8(393228, 0) store8(393229, 0) store8(393230, 0)
+    store8(393231, 205) store8(393232, 128)
+    store8(393233, 184) store8(393234, 1) store8(393235, 0) store8(393236, 0) store8(393237, 0)
+    store8(393238, 187) store8(393239, 64) store8(393240, 10) store8(393241, 6) store8(393242, 0)
+    store8(393243, 185) store8(393244, 2) store8(393245, 0) store8(393246, 0) store8(393247, 0)
+    store8(393248, 205) store8(393249, 128)
+    store8(393250, 184) store8(393251, 3) store8(393252, 0) store8(393253, 0) store8(393254, 0)
+    store8(393255, 187) store8(393256, 64) store8(393257, 0) store8(393258, 0) store8(393259, 0)
+    store8(393260, 205) store8(393261, 128)
+    store8(393262, 184) store8(393263, 2) store8(393264, 0) store8(393265, 0) store8(393266, 0)
+    store8(393267, 205) store8(393268, 128)
+    store8(393269, 235) store8(393270, 254)
+    // 消息 + CRLF（0x60600 / 0x60A40，NUL 结尾）
+    store8(394752, 114)
+    store8(394753, 105)
+    store8(394754, 110)
+    store8(394755, 103)
+    store8(394756, 51)
+    store8(394757, 58)
+    store8(394758, 32)
+    store8(394759, 104)
+    store8(394760, 101)
+    store8(394761, 108)
+    store8(394762, 108)
+    store8(394763, 111)
+    store8(394764, 32)
+    store8(394765, 102)
+    store8(394766, 114)
+    store8(394767, 111)
+    store8(394768, 109)
+    store8(394769, 32)
+    store8(394770, 67)
+    store8(394771, 80)
+    store8(394772, 76)
+    store8(394773, 51)
+    store8(394774, 32)
+    store8(394775, 118)
+    store8(394776, 105)
+    store8(394777, 97)
+    store8(394778, 32)
+    store8(394779, 105)
+    store8(394780, 110)
+    store8(394781, 116)
+    store8(394782, 32)
+    store8(394783, 48)
+    store8(394784, 120)
+    store8(394785, 56)
+    store8(394786, 48)
+    store8(394787, 0)
+    store8(395840, 13)
+    store8(395841, 10)
+    store8(395842, 0)
+    // 3) iretq 帧（进 ring3：RIP/CS/RFLAGS/RSP/SS）
+    store32(131032, 393216)
+    store32(131036, 0)
+    store32(131040, 35)                  // 0x23 = ring3 代码段
+    store32(131044, 0)
+    store32(131048, 2)                   // RFLAGS（IF=0，指令级确定）
+    store32(131052, 0)
+    store32(131056, 409600)              // ring3 栈顶 0x64000
+    store32(131060, 0)
+    store32(131064, 43)                  // 0x2B = ring3 数据段
+    store32(131068, 0)
+    // 4) 页表 0..2MB 加 U/S 位（PML4[0]/PDPT[0]/PD[0]）
+    store32(4096, load32(4096) | 4)
+    store32(8192, load32(8192) | 4)
+    store32(12288, load32(12288) | 4)
+    // 5) 新 GDT + GDTR + lgdt：0x10 data / 0x18 64 位内核代码（保持），
+    //    0x20/0x28 ring3，0x30 TSS
+    gdt_entry(0, 0, 0)
+    gdt_entry(1, 65535, 0)
+    gdt_entry(2, 65535, 13603328)
+    gdt_entry(3, 65535, 11508224)
+    gdt_entry(4, 65535, 11532800)
+    gdt_entry(5, 65535, 13627904)
+    gdt_entry(6, 1333788775, 35072)
+    store32(20344, 0)
+    store32(20348, 0)
+    store16(20268, 63)                   // limit=63：TSS 是 16 字节描述符（共 64B）
+    store32(20270, 20288)
+    store32(20274, 0)
+    run(22824)                           // lgdt [0x4F2C] + cr3 flush
+    // 6) TSS：RSP0 = 0x20000，IOPB=104（无 IO 位图，ring3 不能直接 in/out）
+    let i = 0
+    while i < 26 {
+        store32(20352 + (i * 4), 0)
+        i = i + 1
+    }
+    store32(20356, 131072)
+    store32(20360, 0)
+    store16(20454, 104)
+    run(22816)                           // ltr ax=0x30
+    // 7) TLB flush（U 位/GDT 变更后）
+    run(22839)
+    return 0
+}
+
+fn ring3_run() -> i32 {
+    cli()
+    ring3_setup()
+    serial_write("[ring3] enter CPL3 (iretq)")
+    serial_put(13)
+    serial_put(10)
+    run(22848)                    // 进 ring3；sys_exit 后从这里返回
+    serial_write("[ring3] back in ring0 (sys_exit)")
+    serial_put(13)
+    serial_put(10)
+    if load32(24320) != 0 { sti() }     // 若调度器在跑，恢复中断
+    return 0
+}
+
+// ---------- 多任务调度（抢占式，timer_irq 里轮转 rsp）----------
+// 关键难点：Ds 没有 rsp 读写内建 → 用运行时生成的两段机器码完成上下文切换：
+//   0x5800 switch_stub：push rbp; mov eax,[0x5F10]; mov [rax],rsp;
+//                       mov eax,[0x5F14]; mov rsp,[rax]; pop rbp; ret
+//                       调用约定：之前把「当前任务结构地址」写 0x5F10、
+//                       「下一任务结构地址」写 0x5F14，然后 run(0x5800)。
+//   0x5840 boot_stub ：pop_all(14) + iretq，新任务第一次被调度时从这里启动。
+//   0x5860 park_stub ：jmp $（任务函数若返回，就停在这里空转，仍可被抢占）
+// 任务结构（0x5F40 起，每项 24 B）：[0]保存的 rsp [8]id [12]state [16]栈基址 [20]计数地址
+// 全局：0x5F00 running / 0x5F04 count / 0x5F08 cur / 0x5F0C switches
+//       0x5F10 slot_cur（切换桩读） / 0x5F14 slot_next
+//       0x5F18 cs / 0x5F1C ss / 0x5F20 switch_stub / 0x5F24 boot_stub
+//       0x5F28 task_a 地址 / 0x5F2C task_b 地址（校验用）
+//       0x5FA0/0x5FA4 任务 A/B 计数
+fn task_init() -> i32 {
+    let cs = read_cs()
+    if cs == 0 { cs = 24 }                  // unicorn 无 GDT 时的占位
+    store32(24344, cs)
+    store32(24348, cs - 8)                  // SS：stage2 GDT 里 0x10=data / 0x18=64 位代码
+    store32(24352, 22560)                   // 0x5820 switch stub
+    store32(24356, 22592)                   // 0x5840 boot stub
+    store32(24320, 0)                       // 未启动
+    store32(24324, 0)
+    store32(24328, 0)
+    store32(24332, 0)
+    store32(24360, fnaddr(task_a))
+    store32(24364, fnaddr(task_b))
+    // ---- switch stub（21 字节）----
+    // 语义：slot_cur/slot_next 是「任务结构指针」的存放地址，必须先从槽里取指针
+    // （mov eax,[disp32]），再对任务结构读写 rsp；否则会把 rsp 直接写进槽里。
+    // 全程用 32 位 esp：任务结构/栈地址都 < 4GB，且避免把相邻的 task_cs 读进 rsp 高位。
+    store8(22560, 85)                       // push rbp
+    store8(22561, 139)                      // mov eax, [disp32]
+    store8(22562, 4)
+    store8(22563, 37)
+    store8(22564, 16)                       // 24336 = 0x5F10
+    store8(22565, 95)
+    store8(22566, 0)
+    store8(22567, 0)
+    store8(22568, 137)                      // mov [rax], esp
+    store8(22569, 32)
+    store8(22570, 139)                      // mov eax, [disp32]
+    store8(22571, 4)
+    store8(22572, 37)
+    store8(22573, 20)                       // 24340 = 0x5F14
+    store8(22574, 95)
+    store8(22575, 0)
+    store8(22576, 0)
+    store8(22577, 139)                      // mov esp, [rax]
+    store8(22578, 32)
+    store8(22579, 93)                       // pop rbp
+    store8(22580, 195)                      // ret
+    // ---- boot stub（24 字节）：pop_all 14 个寄存器 + iretq ----
+    store8(22592, 65) store8(22593, 95)     // r15
+    store8(22594, 65) store8(22595, 94)     // r14
+    store8(22596, 65) store8(22597, 93)     // r13
+    store8(22598, 65) store8(22599, 92)     // r12
+    store8(22600, 65) store8(22601, 91)     // r11
+    store8(22602, 65) store8(22603, 90)     // r10
+    store8(22604, 65) store8(22605, 89)     // r9
+    store8(22606, 65) store8(22607, 88)     // r8
+    store8(22608, 95)                       // rdi
+    store8(22609, 94)                       // rsi
+    store8(22610, 91)                       // rbx
+    store8(22611, 90)                       // rdx
+    store8(22612, 89)                       // rcx
+    store8(22613, 88)                       // rax
+    store8(22614, 72)                       // iretq
+    store8(22615, 207)
+    // ---- park stub：jmp $ ----
+    store8(22624, 235)
+    store8(22625, 254)
+    return 0
+}
+
+// 新建任务：分配 16KB 栈 + 构造「被 switch_stub 切进来时」的初始上下文
+// 注意：T2(mcc10) 给每个函数固定 4096B 栈帧，任务函数 + 中断处理帧叠加后
+// 4KB 栈会下溢（实测 T2 产品路径任务栈踩穿）→ 用 16KB 留足余量。
+fn task_create(tid: i32, entry: i32) -> i32 {
+    let stk = kmalloc(16384)
+    let base = (stk + 16384) - 192
+    let i = 0
+    while i < 24 {
+        store32(base + (i * 8), 0)          // 每 8 字节槽清 0（含高 32 位）
+        store32((base + (i * 8)) + 4, 0)
+        i = i + 1
+    }
+    store32(base, 0)                        // 切进来时 pop rbp -> 0
+    store32(base + 8, load32(24356))        // ret -> boot_stub
+    store32(base + 128, entry)              // iretq: RIP = 任务入口
+    store32(base + 136, load32(24344))      // CS
+    store32(base + 144, 514)                // RFLAGS = IF=1
+    store32(base + 152, stk + 16384)        // 任务自己的 rsp
+    store32(base + 160, load32(24348))      // SS
+    let tb = 24384 + (tid * 24)
+    store32(tb, base)
+    store32(tb + 4, 0)
+    store32(tb + 8, tid)
+    store32(tb + 12, 1)                     // state = ready
+    store32(tb + 16, stk)
+    store32(tb + 20, 24480 + ((tid - 1) * 4))
+    return stk
+}
+
+fn task_a() -> i32 {
+    while 1 == 1 {
+        store32(24480, load32(24480) + 1)
+        let i = 0
+        while i < 300 { i = i + 1 }
+    }
+    return 0
+}
+
+fn task_b() -> i32 {
+    while 1 == 1 {
+        store32(24484, load32(24484) + 1)
+        let i = 0
+        while i < 300 { i = i + 1 }
+    }
+    return 0
+}
+
+// 启动：task0 = 当前 main 循环（第一次切换时自然形成），task1/task2 是新上下文
+fn tasks_start() -> i32 {
+    cli()
+    task_create(1, load32(24360))
+    task_create(2, load32(24364))
+    store32(24324, 3)                       // 任务数 = main + task_a + task_b
+    store32(24332, 0)                       // 切换计数
+    store32(24336, 24384)                   // 当前 = task0（main，rsp 由切换桩保存）
+    store32(24340, 24384 + 24)              // 下一个 = task1
+    store32(24328, 1)                       // 切换后当前索引 = 1
+    store32(24320, 1)                       // 调度器开
+    run(load32(24352))                      // 保存 main 上下文 -> 切到 task_a
+    sti()                                   // main 被调度回来时恢复中断（进入时已 cli）
+    return 0
+}
+
+// ---------- 视频抽象：VBE 640x480x32 + 双缓冲；回退 VGA mode 13h ----------
+// stage2（带 VBE 的引导链）启动时把视频参数写到 0x5A00：
+//   0x5A00 flag(1=VBE) / 0x5A04 fb / 0x5A08 w / 0x5A0C h / 0x5A10 pitch / 0x5A14 bpp
+// 无 VBE 时该处为 0 → video_init() 采用 mode 13h 参数，gui_enter() 再调 gfx_on()
+// 编程 VGA 寄存器回 320x200x256。两条路径共用同一套绘制原语（bpp 分支）。
+// 双缓冲：gui_enter 从堆（0x400000 起，2MB 恒等页之外另映射 2..16MB）分配后台缓冲，
+// 全部绘制写后台，每帧一次 gfx_blit() 到显存；光标在显存上直接保存/恢复。
+//
+// 内存布局（新增部分）：
+//   0x5A00..0x5A5F 视频参数 + 绘制状态（见上方常量注释）
+//   0x5C80..0x5CE7 窗口表（3 窗口 × 6 dword：x y w h kind visible）
+//   0x5CD0..0x5CE7 临时区（窗口抬升用；与窗口表第 3 项重叠，故实际用 0x5CF0）
+//   0x6000..0x65EF 内嵌 8x16 字体（95×16，font16_setup 启动时写入）
+//   0x5700..0x57FF 光标背景保存区（8x8 = 64 像素，32bpp 时 256 B）
+fn gfx_on() -> i32 {
+    out8(962, 99)
+    out8(964, 0)
+    out8(965, 3)
+    out8(964, 1)
+    out8(965, 1)
+    out8(964, 2)
+    out8(965, 15)
+    out8(964, 3)
+    out8(965, 0)
+    out8(964, 4)
+    out8(965, 14)
+    out8(980, 17)
+    store32(23816, in8(981) & 127)
+    out8(981, load32(23816))
+    out8(980, 0)
+    out8(981, 95)
+    out8(980, 1)
+    out8(981, 79)
+    out8(980, 2)
+    out8(981, 80)
+    out8(980, 3)
+    out8(981, 130)
+    out8(980, 4)
+    out8(981, 84)
+    out8(980, 5)
+    out8(981, 128)
+    out8(980, 6)
+    out8(981, 191)
+    out8(980, 7)
+    out8(981, 31)
+    out8(980, 9)
+    out8(981, 65)
+    out8(980, 16)
+    out8(981, 156)
+    out8(980, 17)
+    out8(981, 142)
+    out8(980, 18)
+    out8(981, 143)
+    out8(980, 19)
+    out8(981, 40)
+    out8(980, 20)
+    out8(981, 64)
+    out8(980, 21)
+    out8(981, 150)
+    out8(980, 22)
+    out8(981, 185)
+    out8(980, 23)
+    out8(981, 163)
+    out8(980, 24)
+    out8(981, 255)
+    out8(974, 0)
+    out8(975, 0)
+    out8(974, 1)
+    out8(975, 0)
+    out8(974, 2)
+    out8(975, 0)
+    out8(974, 3)
+    out8(975, 0)
+    out8(974, 4)
+    out8(975, 0)
+    out8(974, 5)
+    out8(975, 64)
+    out8(974, 6)
+    out8(975, 5)
+    out8(974, 7)
+    out8(975, 15)
+    out8(974, 8)
+    out8(975, 255)
+    out8(960, 0)
+    out8(960, 1)
+    out8(960, 2)
+    out8(960, 3)
+    out8(960, 4)
+    out8(960, 5)
+    out8(960, 6)
+    out8(960, 7)
+    out8(960, 8)
+    out8(960, 9)
+    out8(960, 10)
+    out8(960, 11)
+    out8(960, 12)
+    out8(960, 13)
+    out8(960, 14)
+    out8(960, 15)
+    out8(960, 16)
+    out8(960, 65)
+    out8(960, 17)
+    out8(960, 0)
+    out8(960, 18)
+    out8(960, 15)
+    out8(960, 19)
+    out8(960, 0)
+    out8(960, 20)
+    out8(960, 0)
+    out8(960, 32)
+    return 0
+}
+
+// 16 色调色板 → 0x00RRGGBB（VBE 32bpp 小端 = B,G,R,X）
+fn gfx_rgb(c: i32) -> i32 {
+    let base = (c >> 3) * 85
+    let bb = base + ((c & 1) * 170)
+    let gg = base + (((c >> 1) & 1) * 170)
+    if c == 6 { gg = 85 }
+    let rr = base + (((c >> 2) & 1) * 170)
+    return bb + (gg * 256) + (rr * 65536)
+}
+
+// 读取 stage2 参数 → 统一绘制状态；不可用时落到 mode 13h 参数
+fn video_init() -> i32 {
+    store32(23076, 0)
+    store32(23072, 0)
+    let ok = 0
+    if load32(23040) == 1 { ok = 1 }
+    if load32(23060) != 32 { ok = 0 }
+    if load32(23048) < 320 { ok = 0 }
+    if load32(23052) < 200 { ok = 0 }
+    if load32(23056) < 640 { ok = 0 }       // pitch ≥ 640（2560，小正数，有符号比较安全）
+    // 注意：帧缓冲物理地址可能 ≥ 0x80000000（QEMU VBE = 0xFD000000）。
+    // Ds/mcc10 的 i32 是**有符号**的，不能写 `load32(23044) < 65536`
+    // （0xFD000000 会被当成负数而误判无效，新 T2 的 32 位有符号 cmp 会暴露此 bug）。
+    // 无符号判断用逻辑右移：地址 < 1MB 才算无效（fb=0/0xA0000 会被判无效）。
+    if (load32(23044) >> 20) == 0 { ok = 0 }
+    if ok == 1 {
+        store32(23080, 4)
+        store32(23100, 2)
+        store32(23104, load32(23048) >> 6)   // 布局单位 u = w/64：1024->16, 800->12, 640->10
+    } else {
+        store32(23040, 0)
+        store32(23044, 655360)
+        store32(23048, 320)
+        store32(23052, 200)
+        store32(23056, 320)
+        store32(23060, 8)
+        store32(23080, 1)
+        store32(23100, 1)
+        store32(23104, 5)
+    }
+    store32(23084, 0)
+    store32(23088, 0)
+    store32(23092, load32(23048))
+    store32(23096, load32(23052))
+    return 0
+}
+
+fn gfx_clipfull() -> i32 {
+    store32(23084, 0)
+    store32(23088, 0)
+    store32(23092, load32(23048))
+    store32(23096, load32(23052))
+    return 0
+}
+
+// 填充矩形：p = w + h*1024 + c*1048576（w,h ≤ 1023），c = 调色板 0..15
+// 先按裁剪矩形夹一次，再进 bpp 专属的内层循环
+fn gfx_rect(x: i32, y: i32, p: i32) -> i32 {
+    let w = p & 1023
+    let h = (p >> 10) & 1023
+    let c = (p >> 20) & 255
+    let ax = x
+    let ay = y
+    let bx = x + w
+    let by = y + h
+    if ax < load32(23084) { ax = load32(23084) }
+    if ay < load32(23088) { ay = load32(23088) }
+    if bx > load32(23092) { bx = load32(23092) }
+    if by > load32(23096) { by = load32(23096) }
+    if ax >= bx { return 0 }
+    if ay >= by { return 0 }
+    let base = load32(23076)
+    if base == 0 { base = load32(23044) }
+    let pitch = load32(23056)
+    let rr = ay
+    if load32(23080) == 4 {
+        let cc = gfx_rgb(c)
+        while rr < by {
+            let addr = base + ((rr * pitch) + (ax * 4))
+            let ccx = ax
+            while ccx < bx {
+                store32(addr, cc)
+                addr = addr + 4
+                ccx = ccx + 1
+            }
+            rr = rr + 1
+        }
+    } else {
+        while rr < by {
+            let addr = base + ((rr * pitch) + ax)
+            let ccx = ax
+            while ccx < bx {
+                store8(addr, c)
+                addr = addr + 1
+                ccx = ccx + 1
+            }
+            rr = rr + 1
+        }
+    }
+    return 0
+}
+
+// 单字符：q = ch + col*256 + sc*65536
+//   sc 1 = 8x8（0x5400 表）/ sc 2 = 8x16（0x6000 真 8x16 表）/ sc 3 = 16x16（8x16 横向 2x）
+fn gfx_char(x: i32, y: i32, q: i32) -> i32 {
+    let chv = q & 255
+    let col = (q >> 8) & 255
+    let sc = (q >> 16) & 255
+    if chv < 32 { chv = 32 }
+    if chv > 126 { chv = 32 }
+    let fo = 21504 + ((chv - 32) * 8)
+    let rows = 8
+    if sc >= 2 {
+        fo = 24576 + ((chv - 32) * 16)
+        rows = 16
+    }
+    // 粗裁剪（按最大 16x16 单元格）
+    if x >= load32(23092) { return 0 }
+    if y >= load32(23096) { return 0 }
+    if (x + 16) <= load32(23084) { return 0 }
+    if (y + 16) <= load32(23088) { return 0 }
+    // 绘制目标：后台缓冲优先，否则显存（窗口内容绘制时后台缓冲已就绪）
+    store32(23824, load32(23044))
+    if load32(23076) != 0 { store32(23824, load32(23076)) }
+    store32(23828, load32(23056))
+    let f4 = 0
+    if load32(23080) == 4 { f4 = 1 }
+    let cc = 0
+    if f4 == 1 { cc = gfx_rgb(col) }
+    let row = 0
+    while row < rows {
+        let bits = load8(fo + row)
+        let ccx = 0
+        while ccx < 8 {
+            if (bits & (128 >> ccx)) != 0 {
+                // sc==3：真正的 16x16（每行 8 位横向展开成 16 像素）；否则 1:1
+                let px = x + ccx
+                if sc == 3 { px = x + (ccx * 2) }
+                let py = y + row
+                if (px >= load32(23084)) && (px < load32(23092)) && (py >= load32(23088)) && (py < load32(23096)) {
+                    if f4 == 1 {
+                        store32(load32(23824) + ((py * load32(23828)) + (px * 4)), cc)
+                    } else {
+                        store8(load32(23824) + ((py * load32(23828)) + px), col)
+                    }
+                }
+                if sc == 3 {
+                    if (px + 1) < load32(23092) {
+                        if f4 == 1 {
+                            store32(load32(23824) + ((py * load32(23828)) + ((px + 1) * 4)), cc)
+                        } else {
+                            store8(load32(23824) + ((py * load32(23828)) + (px + 1)), col)
+                        }
+                    }
+                }
+            }
+            ccx = ccx + 1
+        }
+        row = row + 1
+    }
+    return 0
+}
+
+// 文本：s = 字符串地址 + (c << 24)；c 低 4 位=颜色，高 4 位=字号（0=默认 G_US）
+fn gfx_text(x: i32, y: i32, s: i32) -> i32 {
+    let sp = s & 16777215
+    let c = (s >> 24) & 255
+    let col = c & 15
+    let sc = c >> 4
+    if sc == 0 { sc = load32(23100) }
+    let adv = 8
+    if sc == 3 { adv = 16 }
+    let i = 0
+    let chv = load8(sp)
+    while chv != 0 {
+        if chv != 32 {
+            gfx_char(x + (i * adv), y, chv + (col * 256) + (sc * 65536))
+        }
+        i = i + 1
+        chv = load8(sp + i)
+    }
+    return 0
+}
+
+// 4 位十六进制数（固定色 14 = 黄，默认字号）
+fn gfx_hex4(x: i32, y: i32, v: i32) -> i32 {
+    let i = 0
+    let sc = load32(23100)
+    while i < 4 {
+        let n = (v >> ((3 - i) * 4)) & 15
+        gfx_char(x + (i * 8), y, hexc(n) + (14 * 256) + (sc * 65536))
+        i = i + 1
+    }
+    return 0
+}
+
+// 后台缓冲 → 显存（行跨度可能不同：显存 pitch vs 后台 w*bytespp）
+fn gfx_blit() -> i32 {
+    let back = load32(23076)
+    if back == 0 { return 0 }
+    let fb = load32(23044)
+    let w = load32(23048)
+    let h = load32(23052)
+    let pitch = load32(23056)
+    let rr = 0
+    if load32(23080) == 4 {
+        while rr < h {
+            let sp = back + ((rr * w) * 4)
+            let dp = fb + (rr * pitch)
+            let ccx = 0
+            while ccx < w {
+                store32(dp, load32(sp))
+                sp = sp + 4
+                dp = dp + 4
+                ccx = ccx + 1
+            }
+            rr = rr + 1
+        }
+    } else {
+        while rr < h {
+            let sp = back + (rr * w)
+            let dp = fb + (rr * pitch)
+            let ccx = 0
+            while ccx < w {
+                store8(dp, load8(sp))
+                sp = sp + 1
+                dp = dp + 1
+                ccx = ccx + 1
+            }
+            rr = rr + 1
+        }
+    }
+    return 0
+}
+
+// ---------- 图形控制台镜像（VBE 模式：文本模式控制台仍写 0xB8000，同时画到 LFB）----------
+// 8x16 真字体，80 列 × 30 行；颜色取 VGA 文本属性低/高半字节
+fn con_cell(row: i32, col: i32, cp: i32) -> i32 {
+    if load32(23040) != 1 { return 0 }
+    let chv = cp & 255
+    let atv = (cp >> 8) & 255
+    let fg = atv & 15
+    let bg = (atv >> 4) & 15
+    let x = col * 8
+    let y = row * 16
+    gfx_rect(x, y, 8 + (16 * 1024) + (bg * 1048576))
+    if chv != 32 {
+        gfx_char(x, y, chv + (fg * 256) + 131072)
+    }
+    return 0
+}
+
+// >>> FONT_TABLE_BEGIN（由 _gen_font.py 生成，勿手改）
+// ---------- 内嵌 8x8 字体表（ASCII 32..126，95 字符 × 8 行 = 760 B）----------
+// 数据来源：QEMU SeaBIOS 的 0xFFA6E 8x8 字形表（与 QEMU 测试像素级一致）。
+// 启动时 font_setup() 把字模写到 0x5400；gfx_char 只读这张表，不再碰 BIOS ROM。
+// 布局：0x5400..0x56F7 = 95*8 B；每字符 8 行，每行 1 字节（bit7 = 最左像素）。
+// 注：注释里不写双引号字符，避免 _gen_strpool.py 的字符串正则跨行误配。
+fn font_setup() -> i32 {
+    // ch  32 0x20 SP rows: 00 00 00 00 00 00 00 00
+    store32(21504, 0)
+    store32(21508, 0)
+    // ch  33 0x21 !  rows: 30 78 78 30 30 00 30 00
+    store32(21512, 813201456)
+    store32(21516, 3145776)
+    // ch  34 0x22 DQ rows: 6c 6c 6c 00 00 00 00 00
+    store32(21520, 7105644)
+    store32(21524, 0)
+    // ch  35 0x23 #  rows: 6c 6c fe 6c fe 6c 6c 00
+    store32(21528, 1828613228)
+    store32(21532, 7105790)
+    // ch  36 0x24 $  rows: 30 7c c0 78 0c f8 30 00
+    store32(21536, 2025880624)
+    store32(21540, 3209228)
+    // ch  37 0x25 %  rows: 00 c6 cc 18 30 66 c6 00
+    store32(21544, 416073216)
+    store32(21548, 13002288)
+    // ch  38 0x26 &  rows: 38 6c 38 76 dc cc 76 00
+    store32(21552, 1983409208)
+    store32(21556, 7785692)
+    // ch  39 0x27 SQ rows: 60 60 c0 00 00 00 00 00
+    store32(21560, 12607584)
+    store32(21564, 0)
+    // ch  40 0x28 (  rows: 18 30 60 60 60 30 18 00
+    store32(21568, 1616916504)
+    store32(21572, 1585248)
+    // ch  41 0x29 )  rows: 60 30 18 18 18 30 60 00
+    store32(21576, 404238432)
+    store32(21580, 6303768)
+    // ch  42 0x2a *  rows: 00 66 3c ff 3c 66 00 00
+    store32(21584, 4282148352)
+    store32(21588, 26172)
+    // ch  43 0x2b +  rows: 00 30 30 fc 30 30 00 00
+    store32(21592, 4231016448)
+    store32(21596, 12336)
+    // ch  44 0x2c ,  rows: 00 00 00 00 00 30 30 60
+    store32(21600, 0)
+    store32(21604, 1613770752)
+    // ch  45 0x2d -  rows: 00 00 00 fc 00 00 00 00
+    store32(21608, 4227858432)
+    store32(21612, 0)
+    // ch  46 0x2e .  rows: 00 00 00 00 00 30 30 00
+    store32(21616, 0)
+    store32(21620, 3158016)
+    // ch  47 0x2f /  rows: 06 0c 18 30 60 c0 80 00
+    store32(21624, 806882310)
+    store32(21628, 8437856)
+    // ch  48 0x30 0  rows: 7c c6 ce de f6 e6 7c 00
+    store32(21632, 3738093180)
+    store32(21636, 8185590)
+    // ch  49 0x31 1  rows: 30 70 30 30 30 30 fc 00
+    store32(21640, 808480816)
+    store32(21644, 16527408)
+    // ch  50 0x32 2  rows: 78 cc 0c 38 60 cc fc 00
+    store32(21648, 940362872)
+    store32(21652, 16567392)
+    // ch  51 0x33 3  rows: 78 cc 0c 38 0c cc 78 00
+    store32(21656, 940362872)
+    store32(21660, 7916556)
+    // ch  52 0x34 4  rows: 1c 3c 6c cc fe 0c 1e 00
+    store32(21664, 3429645340)
+    store32(21668, 1969406)
+    // ch  53 0x35 5  rows: fc c0 f8 0c 0c cc 78 00
+    store32(21672, 217628924)
+    store32(21676, 7916556)
+    // ch  54 0x36 6  rows: 38 60 c0 f8 cc cc 78 00
+    store32(21680, 4173357112)
+    store32(21684, 7916748)
+    // ch  55 0x37 7  rows: fc cc 0c 18 30 30 30 00
+    store32(21688, 403492092)
+    store32(21692, 3158064)
+    // ch  56 0x38 8  rows: 78 cc cc 78 cc cc 78 00
+    store32(21696, 2026687608)
+    store32(21700, 7916748)
+    // ch  57 0x39 9  rows: 78 cc cc 7c 0c 18 70 00
+    store32(21704, 2093796472)
+    store32(21708, 7346188)
+    // ch  58 0x3a :  rows: 00 30 30 00 00 30 30 00
+    store32(21712, 3158016)
+    store32(21716, 3158016)
+    // ch  59 0x3b ;  rows: 00 30 30 00 00 30 30 60
+    store32(21720, 3158016)
+    store32(21724, 1613770752)
+    // ch  60 0x3c <  rows: 18 30 60 c0 60 30 18 00
+    store32(21728, 3227529240)
+    store32(21732, 1585248)
+    // ch  61 0x3d =  rows: 00 00 fc 00 00 fc 00 00
+    store32(21736, 16515072)
+    store32(21740, 64512)
+    // ch  62 0x3e >  rows: 60 30 18 0c 18 30 60 00
+    store32(21744, 202911840)
+    store32(21748, 6303768)
+    // ch  63 0x3f ?  rows: 78 cc 0c 18 30 00 30 00
+    store32(21752, 403491960)
+    store32(21756, 3145776)
+    // ch  64 0x40 @  rows: 7c c6 de de de c0 78 00
+    store32(21760, 3739141756)
+    store32(21764, 7913694)
+    // ch  65 0x41 A  rows: 30 78 cc cc fc cc cc 00
+    store32(21768, 3435952176)
+    store32(21772, 13421820)
+    // ch  66 0x42 B  rows: fc 66 66 7c 66 66 fc 00
+    store32(21776, 2087085820)
+    store32(21780, 16541286)
+    // ch  67 0x43 C  rows: 3c 66 c0 c0 c0 66 3c 00
+    store32(21784, 3233834556)
+    store32(21788, 3958464)
+    // ch  68 0x44 D  rows: f8 6c 66 66 66 6c f8 00
+    store32(21792, 1717988600)
+    store32(21796, 16280678)
+    // ch  69 0x45 E  rows: fe 62 68 78 68 62 fe 00
+    store32(21800, 2020107006)
+    store32(21804, 16671336)
+    // ch  70 0x46 F  rows: fe 62 68 78 68 60 f0 00
+    store32(21808, 2020107006)
+    store32(21812, 15753320)
+    // ch  71 0x47 G  rows: 3c 66 c0 c0 ce 66 3e 00
+    store32(21816, 3233834556)
+    store32(21820, 4089550)
+    // ch  72 0x48 H  rows: cc cc cc fc cc cc cc 00
+    store32(21824, 4241280204)
+    store32(21828, 13421772)
+    // ch  73 0x49 I  rows: 78 30 30 30 30 30 78 00
+    store32(21832, 808464504)
+    store32(21836, 7876656)
+    // ch  74 0x4a J  rows: 1e 0c 0c 0c cc cc 78 00
+    store32(21840, 202116126)
+    store32(21844, 7916748)
+    // ch  75 0x4b K  rows: e6 66 6c 78 6c 66 e6 00
+    store32(21848, 2020370150)
+    store32(21852, 15099500)
+    // ch  76 0x4c L  rows: f0 60 60 60 62 66 fe 00
+    store32(21856, 1616929008)
+    store32(21860, 16672354)
+    // ch  77 0x4d M  rows: c6 ee fe fe d6 c6 c6 00
+    store32(21864, 4278120134)
+    store32(21868, 13027030)
+    // ch  78 0x4e N  rows: c6 e6 f6 de ce c6 c6 00
+    store32(21872, 3740722886)
+    store32(21876, 13027022)
+    // ch  79 0x4f O  rows: 38 6c c6 c6 c6 6c 38 00
+    store32(21880, 3334892600)
+    store32(21884, 3697862)
+    // ch  80 0x50 P  rows: fc 66 66 7c 60 60 f0 00
+    store32(21888, 2087085820)
+    store32(21892, 15753312)
+    // ch  81 0x51 Q  rows: 78 cc cc cc dc 78 1c 00
+    store32(21896, 3435973752)
+    store32(21900, 1865948)
+    // ch  82 0x52 R  rows: fc 66 66 7c 6c 66 e6 00
+    store32(21904, 2087085820)
+    store32(21908, 15099500)
+    // ch  83 0x53 S  rows: 78 cc e0 70 1c cc 78 00
+    store32(21912, 1893780600)
+    store32(21916, 7916572)
+    // ch  84 0x54 T  rows: fc b4 30 30 30 30 78 00
+    store32(21920, 808498428)
+    store32(21924, 7876656)
+    // ch  85 0x55 U  rows: cc cc cc cc cc cc fc 00
+    store32(21928, 3435973836)
+    store32(21932, 16567500)
+    // ch  86 0x56 V  rows: cc cc cc cc cc 78 30 00
+    store32(21936, 3435973836)
+    store32(21940, 3176652)
+    // ch  87 0x57 W  rows: c6 c6 c6 d6 fe ee c6 00
+    store32(21944, 3603351238)
+    store32(21948, 13037310)
+    // ch  88 0x58 X  rows: c6 c6 6c 38 38 6c c6 00
+    store32(21952, 946652870)
+    store32(21956, 13003832)
+    // ch  89 0x59 Y  rows: cc cc cc 78 30 30 78 00
+    store32(21960, 2026687692)
+    store32(21964, 7876656)
+    // ch  90 0x5a Z  rows: fe c6 8c 18 32 66 fe 00
+    store32(21968, 411879166)
+    store32(21972, 16672306)
+    // ch  91 0x5b [  rows: 78 60 60 60 60 60 78 00
+    store32(21976, 1616928888)
+    store32(21980, 7888992)
+    // ch  92 0x5c \  rows: c0 60 30 18 0c 06 02 00
+    store32(21984, 405823680)
+    store32(21988, 132620)
+    // ch  93 0x5d ]  rows: 78 18 18 18 18 18 78 00
+    store32(21992, 404232312)
+    store32(21996, 7870488)
+    // ch  94 0x5e ^  rows: 10 38 6c c6 00 00 00 00
+    store32(22000, 3328981008)
+    store32(22004, 0)
+    // ch  95 0x5f _  rows: 00 00 00 00 00 00 00 ff
+    store32(22008, 0)
+    store32(22012, 4278190080)
+    // ch  96 0x60 `  rows: 30 30 18 00 00 00 00 00
+    store32(22016, 1585200)
+    store32(22020, 0)
+    // ch  97 0x61 a  rows: 00 00 78 0c 7c cc 76 00
+    store32(22024, 209190912)
+    store32(22028, 7785596)
+    // ch  98 0x62 b  rows: e0 60 60 7c 66 66 dc 00
+    store32(22032, 2086691040)
+    store32(22036, 14444134)
+    // ch  99 0x63 c  rows: 00 00 78 cc c0 cc 78 00
+    store32(22040, 3430416384)
+    store32(22044, 7916736)
+    // ch 100 0x64 d  rows: 1c 0c 0c 7c cc cc 76 00
+    store32(22048, 2081164316)
+    store32(22052, 7785676)
+    // ch 101 0x65 e  rows: 00 00 78 cc fc c0 78 00
+    store32(22056, 3430416384)
+    store32(22060, 7913724)
+    // ch 102 0x66 f  rows: 38 6c 60 f0 60 60 f0 00
+    store32(22064, 4032851000)
+    store32(22068, 15753312)
+    // ch 103 0x67 g  rows: 00 00 76 cc cc 7c 0c f8
+    store32(22072, 3430285312)
+    store32(22076, 4161567948)
+    // ch 104 0x68 h  rows: e0 60 6c 76 66 66 e6 00
+    store32(22080, 1986814176)
+    store32(22084, 15099494)
+    // ch 105 0x69 i  rows: 30 00 70 30 30 30 78 00
+    store32(22088, 812646448)
+    store32(22092, 7876656)
+    // ch 106 0x6a j  rows: 0c 00 0c 0c 0c cc cc 78
+    store32(22096, 202113036)
+    store32(22100, 2026687500)
+    // ch 107 0x6b k  rows: e0 60 66 6c 78 6c e6 00
+    store32(22104, 1818648800)
+    store32(22108, 15101048)
+    // ch 108 0x6c l  rows: 70 30 30 30 30 30 78 00
+    store32(22112, 808464496)
+    store32(22116, 7876656)
+    // ch 109 0x6d m  rows: 00 00 cc fe fe d6 c6 00
+    store32(22120, 4274782208)
+    store32(22124, 13031166)
+    // ch 110 0x6e n  rows: 00 00 f8 cc cc cc cc 00
+    store32(22128, 3438804992)
+    store32(22132, 13421772)
+    // ch 111 0x6f o  rows: 00 00 78 cc cc cc 78 00
+    store32(22136, 3430416384)
+    store32(22140, 7916748)
+    // ch 112 0x70 p  rows: 00 00 dc 66 66 7c 60 f0
+    store32(22144, 1725693952)
+    store32(22148, 4032855142)
+    // ch 113 0x71 q  rows: 00 00 76 cc cc 7c 0c 1e
+    store32(22152, 3430285312)
+    store32(22156, 504134860)
+    // ch 114 0x72 r  rows: 00 00 dc 76 66 60 f0 00
+    store32(22160, 1994129408)
+    store32(22164, 15753318)
+    // ch 115 0x73 s  rows: 00 00 7c c0 78 0c f8 00
+    store32(22168, 3229351936)
+    store32(22172, 16256120)
+    // ch 116 0x74 t  rows: 10 30 7c 30 30 34 18 00
+    store32(22176, 813445136)
+    store32(22180, 1586224)
+    // ch 117 0x75 u  rows: 00 00 cc cc cc cc 76 00
+    store32(22184, 3435921408)
+    store32(22188, 7785676)
+    // ch 118 0x76 v  rows: 00 00 cc cc cc 78 30 00
+    store32(22192, 3435921408)
+    store32(22196, 3176652)
+    // ch 119 0x77 w  rows: 00 00 c6 d6 fe fe 6c 00
+    store32(22200, 3603300352)
+    store32(22204, 7143166)
+    // ch 120 0x78 x  rows: 00 00 c6 6c 38 6c c6 00
+    store32(22208, 1824915456)
+    store32(22212, 13003832)
+    // ch 121 0x79 y  rows: 00 00 cc cc cc 7c 0c f8
+    store32(22216, 3435921408)
+    store32(22220, 4161567948)
+    // ch 122 0x7a z  rows: 00 00 fc 98 30 64 fc 00
+    store32(22224, 2566651904)
+    store32(22228, 16540720)
+    // ch 123 0x7b {  rows: 1c 30 30 e0 30 30 1c 00
+    store32(22232, 3761254428)
+    store32(22236, 1847344)
+    // ch 124 0x7c |  rows: 18 18 18 00 18 18 18 00
+    store32(22240, 1579032)
+    store32(22244, 1579032)
+    // ch 125 0x7d }  rows: e0 30 30 1c 30 30 e0 00
+    store32(22248, 472920288)
+    store32(22252, 14692400)
+    // ch 126 0x7e ~  rows: 76 dc 00 00 00 00 00 00
+    store32(22256, 56438)
+    store32(22260, 0)
+    return 0
+}
+// <<< FONT_TABLE_END
+
+// >>> FONT16_TABLE_BEGIN（由 ui_gen_font16.py 生成，勿手改）
+// ---------- 内嵌 8x16 字体表（ASCII 32..126，95 字符 × 16 行 = 1520 B）----------
+// 数据来源：QEMU vgabios-stdvga.bin 的标准 VGA 8x16 字模（vgafont16）。
+// 启动时 font16_setup() 把字模写到 0x6000；gfx_char 在字号 2/3 时读这张表。
+fn font16_setup() -> i32 {
+    // ch  32 0x20   rows: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    store32(24576, 0)
+    store32(24580, 0)
+    store32(24584, 0)
+    store32(24588, 0)
+    // ch  33 0x21 ! rows: 00 00 18 3c 3c 3c 18 18 18 00 18 18 00 00 00 00
+    store32(24592, 1008205824)
+    store32(24596, 404241468)
+    store32(24600, 404226072)
+    store32(24604, 0)
+    // ch  34 0x22 ? rows: 00 66 66 66 24 00 00 00 00 00 00 00 00 00 00 00
+    store32(24608, 1717986816)
+    store32(24612, 36)
+    store32(24616, 0)
+    store32(24620, 0)
+    // ch  35 0x23 # rows: 00 00 00 6c 6c fe 6c 6c 6c fe 6c 6c 00 00 00 00
+    store32(24624, 1811939328)
+    store32(24628, 1819082348)
+    store32(24632, 1819082348)
+    store32(24636, 0)
+    // ch  36 0x24 $ rows: 18 18 7c c6 c2 c0 7c 06 06 86 c6 7c 18 18 00 00
+    store32(24640, 3330021400)
+    store32(24644, 108839106)
+    store32(24648, 2093385222)
+    store32(24652, 6168)
+    // ch  37 0x25 % rows: 00 00 00 00 c2 c6 0c 18 30 60 c6 86 00 00 00 00
+    store32(24656, 0)
+    store32(24660, 403490498)
+    store32(24664, 2261147696)
+    store32(24668, 0)
+    // ch  38 0x26 & rows: 00 00 38 6c 6c 38 76 dc cc cc cc 76 00 00 00 00
+    store32(24672, 1815609344)
+    store32(24676, 3698735212)
+    store32(24680, 1993133260)
+    store32(24684, 0)
+    // ch  39 0x27 ' rows: 00 30 30 30 60 00 00 00 00 00 00 00 00 00 00 00
+    store32(24688, 808464384)
+    store32(24692, 96)
+    store32(24696, 0)
+    store32(24700, 0)
+    // ch  40 0x28 ( rows: 00 00 0c 18 30 30 30 30 30 30 18 0c 00 00 00 00
+    store32(24704, 403439616)
+    store32(24708, 808464432)
+    store32(24712, 202911792)
+    store32(24716, 0)
+    // ch  41 0x29 ) rows: 00 00 30 18 0c 0c 0c 0c 0c 0c 18 30 00 00 00 00
+    store32(24720, 405798912)
+    store32(24724, 202116108)
+    store32(24728, 806882316)
+    store32(24732, 0)
+    // ch  42 0x2a * rows: 00 00 00 00 00 66 3c ff 3c 66 00 00 00 00 00 00
+    store32(24736, 0)
+    store32(24740, 4282148352)
+    store32(24744, 26172)
+    store32(24748, 0)
+    // ch  43 0x2b + rows: 00 00 00 00 00 18 18 7e 18 18 00 00 00 00 00 00
+    store32(24752, 0)
+    store32(24756, 2115508224)
+    store32(24760, 6168)
+    store32(24764, 0)
+    // ch  44 0x2c , rows: 00 00 00 00 00 00 00 00 00 18 18 18 30 00 00 00
+    store32(24768, 0)
+    store32(24772, 0)
+    store32(24776, 404232192)
+    store32(24780, 48)
+    // ch  45 0x2d - rows: 00 00 00 00 00 00 00 fe 00 00 00 00 00 00 00 00
+    store32(24784, 0)
+    store32(24788, 4261412864)
+    store32(24792, 0)
+    store32(24796, 0)
+    // ch  46 0x2e . rows: 00 00 00 00 00 00 00 00 00 00 18 18 00 00 00 00
+    store32(24800, 0)
+    store32(24804, 0)
+    store32(24808, 404226048)
+    store32(24812, 0)
+    // ch  47 0x2f / rows: 00 00 00 00 02 06 0c 18 30 60 c0 80 00 00 00 00
+    store32(24816, 0)
+    store32(24820, 403441154)
+    store32(24824, 2160091184)
+    store32(24828, 0)
+    // ch  48 0x30 0 rows: 00 00 3c 66 c3 c3 db db c3 c3 66 3c 00 00 00 00
+    store32(24832, 1715208192)
+    store32(24836, 3688612803)
+    store32(24840, 1013367747)
+    store32(24844, 0)
+    // ch  49 0x31 1 rows: 00 00 18 38 78 18 18 18 18 18 18 7e 00 00 00 00
+    store32(24848, 941096960)
+    store32(24852, 404232312)
+    store32(24856, 2115508248)
+    store32(24860, 0)
+    // ch  50 0x32 2 rows: 00 00 7c c6 06 0c 18 30 60 c0 c6 fe 00 00 00 00
+    store32(24864, 3330015232)
+    store32(24868, 806882310)
+    store32(24872, 4274438240)
+    store32(24876, 0)
+    // ch  51 0x33 3 rows: 00 00 7c c6 06 06 3c 06 06 06 c6 7c 00 00 00 00
+    store32(24880, 3330015232)
+    store32(24884, 104596998)
+    store32(24888, 2093352454)
+    store32(24892, 0)
+    // ch  52 0x34 4 rows: 00 00 0c 1c 3c 6c cc fe 0c 0c 0c 1e 00 00 00 00
+    store32(24896, 470548480)
+    store32(24900, 4274809916)
+    store32(24904, 504105996)
+    store32(24908, 0)
+    // ch  53 0x35 5 rows: 00 00 fe c0 c0 c0 fc 06 06 06 c6 7c 00 00 00 00
+    store32(24912, 3237871616)
+    store32(24916, 117227712)
+    store32(24920, 2093352454)
+    store32(24924, 0)
+    // ch  54 0x36 6 rows: 00 00 38 60 c0 c0 fc c6 c6 c6 c6 7c 00 00 00 00
+    store32(24928, 1614282752)
+    store32(24932, 3338453184)
+    store32(24936, 2093401798)
+    store32(24940, 0)
+    // ch  55 0x37 7 rows: 00 00 fe c6 06 06 0c 18 30 30 30 30 00 00 00 00
+    store32(24944, 3338534912)
+    store32(24948, 403441158)
+    store32(24952, 808464432)
+    store32(24956, 0)
+    // ch  56 0x38 8 rows: 00 00 7c c6 c6 c6 7c c6 c6 c6 c6 7c 00 00 00 00
+    store32(24960, 3330015232)
+    store32(24964, 3330066118)
+    store32(24968, 2093401798)
+    store32(24972, 0)
+    // ch  57 0x39 9 rows: 00 00 7c c6 c6 c6 7e 06 06 06 0c 78 00 00 00 00
+    store32(24976, 3330015232)
+    store32(24980, 108971718)
+    store32(24984, 2014053894)
+    store32(24988, 0)
+    // ch  58 0x3a : rows: 00 00 00 00 18 18 00 00 00 18 18 00 00 00 00 00
+    store32(24992, 0)
+    store32(24996, 6168)
+    store32(25000, 1579008)
+    store32(25004, 0)
+    // ch  59 0x3b ; rows: 00 00 00 00 18 18 00 00 00 18 18 30 00 00 00 00
+    store32(25008, 0)
+    store32(25012, 6168)
+    store32(25016, 806885376)
+    store32(25020, 0)
+    // ch  60 0x3c < rows: 00 00 00 06 0c 18 30 60 30 18 0c 06 00 00 00 00
+    store32(25024, 100663296)
+    store32(25028, 1613764620)
+    store32(25032, 101455920)
+    store32(25036, 0)
+    // ch  61 0x3d = rows: 00 00 00 00 00 7e 00 00 7e 00 00 00 00 00 00 00
+    store32(25040, 0)
+    store32(25044, 32256)
+    store32(25048, 126)
+    store32(25052, 0)
+    // ch  62 0x3e > rows: 00 00 00 60 30 18 0c 06 0c 18 30 60 00 00 00 00
+    store32(25056, 1610612736)
+    store32(25060, 101455920)
+    store32(25064, 1613764620)
+    store32(25068, 0)
+    // ch  63 0x3f ? rows: 00 00 7c c6 c6 0c 18 18 18 00 18 18 00 00 00 00
+    store32(25072, 3330015232)
+    store32(25076, 404229318)
+    store32(25080, 404226072)
+    store32(25084, 0)
+    // ch  64 0x40 @ rows: 00 00 00 7c c6 c6 de de de dc c0 7c 00 00 00 00
+    store32(25088, 2080374784)
+    store32(25092, 3739141830)
+    store32(25096, 2093014238)
+    store32(25100, 0)
+    // ch  65 0x41 A rows: 00 00 10 38 6c c6 c6 fe c6 c6 c6 c6 00 00 00 00
+    store32(25104, 940572672)
+    store32(25108, 4274439788)
+    store32(25112, 3334915782)
+    store32(25116, 0)
+    // ch  66 0x42 B rows: 00 00 fc 66 66 66 7c 66 66 66 66 fc 00 00 00 00
+    store32(25120, 1727791104)
+    store32(25124, 1719428710)
+    store32(25128, 4234569318)
+    store32(25132, 0)
+    // ch  67 0x43 C rows: 00 00 3c 66 c2 c0 c0 c0 c0 c2 66 3c 00 00 00 00
+    store32(25136, 1715208192)
+    store32(25140, 3233857730)
+    store32(25144, 1013367488)
+    store32(25148, 0)
+    // ch  68 0x44 D rows: 00 00 f8 6c 66 66 66 66 66 66 6c f8 00 00 00 00
+    store32(25152, 1828192256)
+    store32(25156, 1717986918)
+    store32(25160, 4167853670)
+    store32(25164, 0)
+    // ch  69 0x45 E rows: 00 00 fe 66 62 68 78 68 60 62 66 fe 00 00 00 00
+    store32(25168, 1727922176)
+    store32(25172, 1752721506)
+    store32(25176, 4268122720)
+    store32(25180, 0)
+    // ch  70 0x46 F rows: 00 00 fe 66 62 68 78 68 60 60 60 f0 00 00 00 00
+    store32(25184, 1727922176)
+    store32(25188, 1752721506)
+    store32(25192, 4032847968)
+    store32(25196, 0)
+    // ch  71 0x47 G rows: 00 00 3c 66 c2 c0 c0 de c6 c6 66 3a 00 00 00 00
+    store32(25200, 1715208192)
+    store32(25204, 3737174210)
+    store32(25208, 979814086)
+    store32(25212, 0)
+    // ch  72 0x48 H rows: 00 00 c6 c6 c6 c6 fe c6 c6 c6 c6 c6 00 00 00 00
+    store32(25216, 3334864896)
+    store32(25220, 3338585798)
+    store32(25224, 3334915782)
+    store32(25228, 0)
+    // ch  73 0x49 I rows: 00 00 3c 18 18 18 18 18 18 18 18 3c 00 00 00 00
+    store32(25232, 406585344)
+    store32(25236, 404232216)
+    store32(25240, 1008211992)
+    store32(25244, 0)
+    // ch  74 0x4a J rows: 00 00 1e 0c 0c 0c 0c 0c cc cc cc 78 00 00 00 00
+    store32(25248, 203292672)
+    store32(25252, 202116108)
+    store32(25256, 2026687692)
+    store32(25260, 0)
+    // ch  75 0x4b K rows: 00 00 e6 66 66 6c 78 78 6c 66 66 e6 00 00 00 00
+    store32(25264, 1726349312)
+    store32(25268, 2021157990)
+    store32(25272, 3865470572)
+    store32(25276, 0)
+    // ch  76 0x4c L rows: 00 00 f0 60 60 60 60 60 60 62 66 fe 00 00 00 00
+    store32(25280, 1626341376)
+    store32(25284, 1616928864)
+    store32(25288, 4268122720)
+    store32(25292, 0)
+    // ch  77 0x4d M rows: 00 00 c3 e7 ff ff db c3 c3 c3 c3 c3 00 00 00 00
+    store32(25296, 3888316416)
+    store32(25300, 3285975039)
+    store32(25304, 3284386755)
+    store32(25308, 0)
+    // ch  78 0x4e N rows: 00 00 c6 e6 f6 fe de ce c6 c6 c6 c6 00 00 00 00
+    store32(25312, 3871735808)
+    store32(25316, 3470720758)
+    store32(25320, 3334915782)
+    store32(25324, 0)
+    // ch  79 0x4f O rows: 00 00 7c c6 c6 c6 c6 c6 c6 c6 c6 7c 00 00 00 00
+    store32(25328, 3330015232)
+    store32(25332, 3334915782)
+    store32(25336, 2093401798)
+    store32(25340, 0)
+    // ch  80 0x50 P rows: 00 00 fc 66 66 66 7c 60 60 60 60 f0 00 00 00 00
+    store32(25344, 1727791104)
+    store32(25348, 1618765414)
+    store32(25352, 4032847968)
+    store32(25356, 0)
+    // ch  81 0x51 Q rows: 00 00 7c c6 c6 c6 c6 c6 c6 d6 de 7c 0c 0e 00 00
+    store32(25360, 3330015232)
+    store32(25364, 3334915782)
+    store32(25368, 2094978758)
+    store32(25372, 3596)
+    // ch  82 0x52 R rows: 00 00 fc 66 66 66 7c 6c 66 66 66 e6 00 00 00 00
+    store32(25376, 1727791104)
+    store32(25380, 1820092006)
+    store32(25384, 3865470566)
+    store32(25388, 0)
+    // ch  83 0x53 S rows: 00 00 7c c6 c6 60 38 0c 06 c6 c6 7c 00 00 00 00
+    store32(25392, 3330015232)
+    store32(25396, 205021382)
+    store32(25400, 2093401606)
+    store32(25404, 0)
+    // ch  84 0x54 T rows: 00 00 ff db 99 18 18 18 18 18 18 3c 00 00 00 00
+    store32(25408, 3690921984)
+    store32(25412, 404232345)
+    store32(25416, 1008211992)
+    store32(25420, 0)
+    // ch  85 0x55 U rows: 00 00 c6 c6 c6 c6 c6 c6 c6 c6 c6 7c 00 00 00 00
+    store32(25424, 3334864896)
+    store32(25428, 3334915782)
+    store32(25432, 2093401798)
+    store32(25436, 0)
+    // ch  86 0x56 V rows: 00 00 c3 c3 c3 c3 c3 c3 c3 66 3c 18 00 00 00 00
+    store32(25440, 3284336640)
+    store32(25444, 3284386755)
+    store32(25448, 406611651)
+    store32(25452, 0)
+    // ch  87 0x57 W rows: 00 00 c3 c3 c3 c3 c3 db db ff 66 66 00 00 00 00
+    store32(25456, 3284336640)
+    store32(25460, 3687039939)
+    store32(25464, 1718026203)
+    store32(25468, 0)
+    // ch  88 0x58 X rows: 00 00 c3 c3 66 3c 18 18 3c 66 c3 c3 00 00 00 00
+    store32(25472, 3284336640)
+    store32(25476, 404241510)
+    store32(25480, 3284362812)
+    store32(25484, 0)
+    // ch  89 0x59 Y rows: 00 00 c3 c3 c3 66 3c 18 18 18 18 3c 00 00 00 00
+    store32(25488, 3284336640)
+    store32(25492, 406611651)
+    store32(25496, 1008211992)
+    store32(25500, 0)
+    // ch  90 0x5a Z rows: 00 00 ff c3 86 0c 18 30 60 c1 c3 ff 00 00 00 00
+    store32(25504, 3288268800)
+    store32(25508, 806882438)
+    store32(25512, 4291019104)
+    store32(25516, 0)
+    // ch  91 0x5b [ rows: 00 00 3c 30 30 30 30 30 30 30 30 3c 00 00 00 00
+    store32(25520, 809238528)
+    store32(25524, 808464432)
+    store32(25528, 1009791024)
+    store32(25532, 0)
+    // ch  92 0x5c ? rows: 00 00 00 80 c0 e0 70 38 1c 0e 06 02 00 00 00 00
+    store32(25536, 2147483648)
+    store32(25540, 946921664)
+    store32(25544, 33951260)
+    store32(25548, 0)
+    // ch  93 0x5d ] rows: 00 00 3c 0c 0c 0c 0c 0c 0c 0c 0c 3c 00 00 00 00
+    store32(25552, 205258752)
+    store32(25556, 202116108)
+    store32(25560, 1007422476)
+    store32(25564, 0)
+    // ch  94 0x5e ^ rows: 10 38 6c c6 00 00 00 00 00 00 00 00 00 00 00 00
+    store32(25568, 3328981008)
+    store32(25572, 0)
+    store32(25576, 0)
+    store32(25580, 0)
+    // ch  95 0x5f _ rows: 00 00 00 00 00 00 00 00 00 00 00 00 00 ff 00 00
+    store32(25584, 0)
+    store32(25588, 0)
+    store32(25592, 0)
+    store32(25596, 65280)
+    // ch  96 0x60 ` rows: 30 30 18 00 00 00 00 00 00 00 00 00 00 00 00 00
+    store32(25600, 1585200)
+    store32(25604, 0)
+    store32(25608, 0)
+    store32(25612, 0)
+    // ch  97 0x61 a rows: 00 00 00 00 00 78 0c 7c cc cc cc 76 00 00 00 00
+    store32(25616, 0)
+    store32(25620, 2081191936)
+    store32(25624, 1993133260)
+    store32(25628, 0)
+    // ch  98 0x62 b rows: 00 00 e0 60 60 78 6c 66 66 66 66 7c 00 00 00 00
+    store32(25632, 1625292800)
+    store32(25636, 1718384736)
+    store32(25640, 2087085670)
+    store32(25644, 0)
+    // ch  99 0x63 c rows: 00 00 00 00 00 7c c6 c0 c0 c0 c6 7c 00 00 00 00
+    store32(25648, 0)
+    store32(25652, 3234233344)
+    store32(25656, 2093400256)
+    store32(25660, 0)
+    // ch 100 0x64 d rows: 00 00 1c 0c 0c 3c 6c cc cc cc cc 76 00 00 00 00
+    store32(25664, 203161600)
+    store32(25668, 3429645324)
+    store32(25672, 1993133260)
+    store32(25676, 0)
+    // ch 101 0x65 e rows: 00 00 00 00 00 7c c6 fe c0 c0 c6 7c 00 00 00 00
+    store32(25680, 0)
+    store32(25684, 4274420736)
+    store32(25688, 2093400256)
+    store32(25692, 0)
+    // ch 102 0x66 f rows: 00 00 38 6c 64 60 f0 60 60 60 60 f0 00 00 00 00
+    store32(25696, 1815609344)
+    store32(25700, 1626366052)
+    store32(25704, 4032847968)
+    store32(25708, 0)
+    // ch 103 0x67 g rows: 00 00 00 00 00 76 cc cc cc cc cc 7c 0c cc 78 00
+    store32(25712, 0)
+    store32(25716, 3435951616)
+    store32(25720, 2093796556)
+    store32(25724, 7916556)
+    // ch 104 0x68 h rows: 00 00 e0 60 60 6c 76 66 66 66 66 e6 00 00 00 00
+    store32(25728, 1625292800)
+    store32(25732, 1719037024)
+    store32(25736, 3865470566)
+    store32(25740, 0)
+    // ch 105 0x69 i rows: 00 00 18 18 00 38 18 18 18 18 18 3c 00 00 00 00
+    store32(25744, 404226048)
+    store32(25748, 404240384)
+    store32(25752, 1008211992)
+    store32(25756, 0)
+    // ch 106 0x6a j rows: 00 00 06 06 00 0e 06 06 06 06 06 06 66 66 3c 00
+    store32(25760, 101056512)
+    store32(25764, 101060096)
+    store32(25768, 101058054)
+    store32(25772, 3958374)
+    // ch 107 0x6b k rows: 00 00 e0 60 60 66 6c 78 78 6c 66 e6 00 00 00 00
+    store32(25776, 1625292800)
+    store32(25780, 2020370016)
+    store32(25784, 3865472120)
+    store32(25788, 0)
+    // ch 108 0x6c l rows: 00 00 38 18 18 18 18 18 18 18 18 3c 00 00 00 00
+    store32(25792, 406323200)
+    store32(25796, 404232216)
+    store32(25800, 1008211992)
+    store32(25804, 0)
+    // ch 109 0x6d m rows: 00 00 00 00 00 e6 ff db db db db db 00 00 00 00
+    store32(25808, 0)
+    store32(25812, 3690980864)
+    store32(25816, 3688618971)
+    store32(25820, 0)
+    // ch 110 0x6e n rows: 00 00 00 00 00 dc 66 66 66 66 66 66 00 00 00 00
+    store32(25824, 0)
+    store32(25828, 1718017024)
+    store32(25832, 1717986918)
+    store32(25836, 0)
+    // ch 111 0x6f o rows: 00 00 00 00 00 7c c6 c6 c6 c6 c6 7c 00 00 00 00
+    store32(25840, 0)
+    store32(25844, 3334896640)
+    store32(25848, 2093401798)
+    store32(25852, 0)
+    // ch 112 0x70 p rows: 00 00 00 00 00 dc 66 66 66 66 66 7c 60 60 f0 00
+    store32(25856, 0)
+    store32(25860, 1718017024)
+    store32(25864, 2087085670)
+    store32(25868, 15753312)
+    // ch 113 0x71 q rows: 00 00 00 00 00 76 cc cc cc cc cc 7c 0c 0c 1e 00
+    store32(25872, 0)
+    store32(25876, 3435951616)
+    store32(25880, 2093796556)
+    store32(25884, 1969164)
+    // ch 114 0x72 r rows: 00 00 00 00 00 dc 76 66 60 60 60 f0 00 00 00 00
+    store32(25888, 0)
+    store32(25892, 1719065600)
+    store32(25896, 4032847968)
+    store32(25900, 0)
+    // ch 115 0x73 s rows: 00 00 00 00 00 7c c6 60 38 0c c6 7c 00 00 00 00
+    store32(25904, 0)
+    store32(25908, 1623620608)
+    store32(25912, 2093354040)
+    store32(25916, 0)
+    // ch 116 0x74 t rows: 00 00 10 30 30 fc 30 30 30 30 36 1c 00 00 00 00
+    store32(25920, 806354944)
+    store32(25924, 808516656)
+    store32(25928, 473313328)
+    store32(25932, 0)
+    // ch 117 0x75 u rows: 00 00 00 00 00 cc cc cc cc cc cc 76 00 00 00 00
+    store32(25936, 0)
+    store32(25940, 3435973632)
+    store32(25944, 1993133260)
+    store32(25948, 0)
+    // ch 118 0x76 v rows: 00 00 00 00 00 c3 c3 c3 c3 66 3c 18 00 00 00 00
+    store32(25952, 0)
+    store32(25956, 3284386560)
+    store32(25960, 406611651)
+    store32(25964, 0)
+    // ch 119 0x77 w rows: 00 00 00 00 00 c3 c3 c3 db db ff 66 00 00 00 00
+    store32(25968, 0)
+    store32(25972, 3284386560)
+    store32(25976, 1728043995)
+    store32(25980, 0)
+    // ch 120 0x78 x rows: 00 00 00 00 00 c3 66 3c 18 3c 66 c3 00 00 00 00
+    store32(25984, 0)
+    store32(25988, 1013367552)
+    store32(25992, 3278257176)
+    store32(25996, 0)
+    // ch 121 0x79 y rows: 00 00 00 00 00 c6 c6 c6 c6 c6 c6 7e 06 0c f8 00
+    store32(26000, 0)
+    store32(26004, 3334915584)
+    store32(26008, 2126956230)
+    store32(26012, 16256006)
+    // ch 122 0x7a z rows: 00 00 00 00 00 fe cc 18 30 60 c6 fe 00 00 00 00
+    store32(26016, 0)
+    store32(26020, 416087552)
+    store32(26024, 4274413616)
+    store32(26028, 0)
+    // ch 123 0x7b { rows: 00 00 0e 18 18 18 70 18 18 18 18 0e 00 00 00 00
+    store32(26032, 403570688)
+    store32(26036, 409999384)
+    store32(26040, 236460056)
+    store32(26044, 0)
+    // ch 124 0x7c | rows: 00 00 18 18 18 18 00 18 18 18 18 18 00 00 00 00
+    store32(26048, 404226048)
+    store32(26052, 402659352)
+    store32(26056, 404232216)
+    store32(26060, 0)
+    // ch 125 0x7d } rows: 00 00 70 18 18 18 0e 18 18 18 18 70 00 00 00 00
+    store32(26064, 409993216)
+    store32(26068, 403576856)
+    store32(26072, 1880627224)
+    store32(26076, 0)
+    // ch 126 0x7e ~ rows: 00 00 76 dc 00 00 00 00 00 00 00 00 00 00 00 00
+    store32(26080, 3698720768)
+    store32(26084, 0)
+    store32(26088, 0)
+    store32(26092, 0)
+    return 0
+}
+// <<< FONT16_TABLE_END
+
+// ---------- 窗口 / 控件布局 ----------
+// 窗口表：23680 起，每窗口 6 dword（x y w h kind visible）
+// kind: 0=System Monitor 1=Log 2=Editor
+fn win_base(i: i32) -> i32 {
+    return 23680 + (i * 24)
+}
+
+fn gui_layout() -> i32 {
+    let u = load32(23104)
+    store32(23680, 3 * u)
+    store32(23684, 4 * u)
+    store32(23688, 30 * u)
+    store32(23692, 22 * u)
+    store32(23696, 0)
+    store32(23700, 1)
+    store32(23704, 24 * u)
+    store32(23708, 16 * u)
+    store32(23712, 30 * u)
+    store32(23716, 23 * u)
+    store32(23720, 1)
+    store32(23724, 1)
+    store32(23728, 38 * u)
+    store32(23732, 3 * u)
+    store32(23736, 23 * u)
+    store32(23740, 14 * u)
+    store32(23744, 2)
+    store32(23748, 1)
+    return 0
+}
+
+// 把窗口 i 抬到最上层（数组顺序 = Z 序，0 最底、2 最顶）
+fn win_raise(i: i32) -> i32 {
+    if i >= 2 { return 0 }
+    let k = 0
+    while k < 6 {
+        store32(23792 + (k * 4), load32(win_base(i) + (k * 4)))
+        k = k + 1
+    }
+    let j = i
+    while j < 2 {
+        k = 0
+        while k < 6 {
+            store32(win_base(j) + (k * 4), load32(win_base(j + 1) + (k * 4)))
+            k = k + 1
+        }
+        j = j + 1
+    }
+    k = 0
+    while k < 6 {
+        store32(win_base(2) + (k * 4), load32(23792 + (k * 4)))
+        k = k + 1
+    }
+    return 0
+}
+
+fn win_find_raise(kind: i32) -> i32 {
+    let i = 0
+    while i < 3 {
+        if load32(win_base(i) + 16) == kind {
+            store32(win_base(i) + 20, 1)
+            win_raise(i)
+            store32(23624, 2)
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// 关闭按钮 / 标题栏 / 内容命中：返回命中码（0=无）
+// 200+i 标题栏 / 300+i 关闭 / 400+i 内容 / 500+i 复选框 / 600+i 滚动上
+// 610+i 滚动下 / 620+i 滚动条轨道 / 700+i 编辑框
+fn win_hit(i: i32) -> i32 {
+    let b = win_base(i)
+    if load32(b + 20) == 0 { return 0 }
+    let x = load32(b)
+    let y = load32(b + 4)
+    let w = load32(b + 8)
+    let h = load32(b + 12)
+    let mx = load32(23568)
+    let my = load32(23572)
+    if mx < x { return 0 }
+    if mx >= (x + w) { return 0 }
+    if my < y { return 0 }
+    if my >= (y + h) { return 0 }
+    if mx >= (x + (w - 22)) {
+        if my < (y + 20) { return 300 + i }
+    }
+    if my < (y + 20) { return 200 + i }
+    if load32(b + 16) == 0 {
+        let byy = y + 24 + ((load32(23100) * 10) * 5)
+        if mx >= (x + 6) && mx < (x + 80) && my >= byy && my < (byy + 18) {
+            return 500 + i
+        }
+        return 400 + i
+    }
+    if load32(b + 16) == 1 {
+        if mx >= (x + (w - 16)) {
+            if my < (y + 36) { return 600 + i }
+            if my >= (y + (h - 18)) { return 610 + i }
+            return 620 + i
+        }
+        return 400 + i
+    }
+    return 700 + i
+}
+
+fn gui_hit() -> i32 {
+    let mx = load32(23568)
+    let my = load32(23572)
+    if my < 20 {
+        if mx >= 4 && mx < 52 { return 1 }
+        if mx >= 52 && mx < 100 { return 2 }
+        if mx >= 100 && mx < 148 { return 3 }
+        return 0
+    }
+    let mo = load32(23640)
+    if mo != 0 {
+        let px = 4 + ((mo - 1) * 48)
+        if mx >= px && mx < (px + 120) && my >= 22 && my < 84 {
+            if my < 44 { return 100 + (mo * 10) }
+            if my < 64 { return 101 + (mo * 10) }
+            return 102 + (mo * 10)
+        }
+    }
+    let j = 0
+    while j < 3 {
+        let i = 2 - j
+        let c = win_hit(i)
+        if c != 0 { return c }
+        j = j + 1
+    }
+    return 0
+}
+
+// ---------- 窗口内容 ----------
+fn win_body_info(x: i32, y: i32, p: i32) -> i32 {
+    let lh = load32(23100) * 10
+    gfx_text(x + 6, y + 4, "kernel   Ds compiled" + 184549376)
+    gfx_text(x + 6, y + 4 + lh, "heap     bump 0x400000" + 184549376)
+    if load32(23040) == 1 {
+        gfx_text(x + 6, y + 4 + (lh * 2), "video    VBE hi-res" + 184549376)
+    }
+    if load32(23040) != 1 {
+        gfx_text(x + 6, y + 4 + (lh * 2), "video    VGA mode 13h" + 184549376)
+    }
+    gfx_text(x + 6, y + 4 + (lh * 3), "mouse    IRQ12 n=" + 184549376)
+    gfx_hex4(x + 6 + 128, y + 4 + (lh * 3), load32(23648))
+    gfx_text(x + 6, y + 4 + (lh * 4), "kbd      IRQ1  n=" + 184549376)
+    gfx_hex4(x + 6 + 128, y + 4 + (lh * 4), load32(23556))
+    let by = y + 4 + (lh * 5)
+    gfx_rect(x + 6, by, 14 + (14 * 1024) + (8 * 1048576))
+    if load32(23664) != 0 {
+        gfx_rect(x + 8, by + 2, 10 + (10 * 1024) + (10 * 1048576))
+    }
+    gfx_text(x + 26, by + 3, "Check" + 251658240)
+    return 0
+}
+
+fn win_body_log(x: i32, y: i32, p: i32) -> i32 {
+    let w = p & 1023
+    let h = (p >> 10) & 1023
+    let lh = load32(23100) * 10
+    let rows = 0
+    while ((rows + 1) * lh) <= (h - 6) { rows = rows + 1 }
+    let n = load32(20224)
+    let sc = load32(23668)
+    let maxsc = 0
+    if n > rows { maxsc = n - rows }
+    if sc > maxsc { sc = maxsc }
+    let start = 0
+    let need = rows + sc
+    if n > need { start = n - need }
+    let r = 0
+    while r < rows {
+        let k = start + r
+        if k < n {
+            gfx_text(x + 4, y + 2 + (r * lh), (16384 + ((k & 63) * 64)) + 117440512)
+        }
+        r = r + 1
+    }
+    let sx = x + (w - 16)
+    gfx_rect(sx, y, 14 + (h * 1024) + (8 * 1048576))
+    gfx_rect(sx + 2, y + 2, 10 + ((h - 4) * 1024) + (7 * 1048576))
+    gfx_rect(sx + 2, y + 2, 10 + (12 * 1024) + (15 * 1048576))
+    gfx_rect(sx + 2, y + (h - 14), 10 + (12 * 1024) + (15 * 1048576))
+    gfx_char(sx + 3, y + 3, 94 + 65536)
+    gfx_char(sx + 3, y + (h - 12), 118 + 65536)
+    let ty = y + 18 + ((sc * lh) >> 1)
+    if ty > (y + (h - (lh + 14))) { ty = y + (h - (lh + 14)) }
+    if ty < (y + 18) { ty = y + 18 }
+    gfx_rect(sx + 2, ty, 10 + (16 * 1024) + (11 * 1048576))
+    return 0
+}
+
+fn win_body_edit(x: i32, y: i32, p: i32) -> i32 {
+    let lh = load32(23100) * 10
+    let w = p & 1023
+    gfx_text(x + 6, y + 4, "Type here" + 184549376)
+    let tx = x + 6
+    let ty = y + 4 + lh
+    let tw = w - 12
+    let th = lh + 10
+    gfx_rect(tx, ty, tw + (th * 1024) + (8 * 1048576))
+    gfx_rect(tx + 2, ty + 2, (tw - 4) + ((th - 4) * 1024) + (15 * 1048576))
+    gfx_text(tx + 4, ty + 3, 24064)
+    let n = load32(23644)
+    if load32(23660) != 0 {
+        gfx_rect(tx + 4 + (n * 8), ty + 5, 2 + ((lh) * 1024) + (1 * 1048576))
+    }
+    gfx_text(tx, ty + th + 6, "cmd:" + 251658240)
+    gfx_text(tx + 48, ty + th + 6, 24128 + 251658240)
+    return 0
+}
+
+fn win_draw(i: i32) -> i32 {
+    let b = win_base(i)
+    if load32(b + 20) == 0 { return 0 }
+    let x = load32(b)
+    let y = load32(b + 4)
+    let w = load32(b + 8)
+    let h = load32(b + 12)
+    let kind = load32(b + 16)
+    let tc = 7
+    let tfg = 0
+    if i == load32(23624) {
+        tc = 1
+        tfg = 15
+    }
+    gfx_rect(x + 3, y + 3, w + (h * 1024) + (8 * 1048576))
+    gfx_rect(x, y, w + (h * 1024) + (8 * 1048576))
+    gfx_rect(x + 1, y + 1, (w - 2) + ((h - 2) * 1024) + (7 * 1048576))
+    gfx_rect(x + 2, y + 2, (w - 4) + (18 * 1024) + (tc * 1048576))
+    let cbc = 12
+    if load32(23616) == (300 + i) { cbc = 15 }
+    gfx_rect(x + (w - 22), y + 3, 16 + (16 * 1024) + (cbc * 1048576))
+    gfx_char(x + (w - 18), y + 7, 120 + 65536)
+    store32(23084, x + 2)
+    store32(23088, y + 2)
+    store32(23092, x + (w - 2))
+    store32(23096, y + 20)
+    let tsc = load32(23100) + 1     // VBE: 3（16x16 大标题）/ 回退: 2（8x16）
+    if kind == 0 { gfx_text(x + 6, y + 4, "System Monitor" + (tfg * 16777216) + (tsc * 268435456)) }
+    if kind == 1 { gfx_text(x + 6, y + 4, "Log" + (tfg * 16777216) + (tsc * 268435456)) }
+    if kind == 2 { gfx_text(x + 6, y + 4, "Editor" + (tfg * 16777216) + (tsc * 268435456)) }
+    let cx = x + 2
+    let cy = y + 20
+    let cw = w - 4
+    let chh = h - 22
+    store32(23084, cx)
+    store32(23088, cy)
+    store32(23092, cx + cw)
+    store32(23096, cy + chh)
+    gfx_rect(cx, cy, cw + (chh * 1024))
+    if kind == 0 { win_body_info(cx, cy, cw + (chh * 1024)) }
+    if kind == 1 { win_body_log(cx, cy, cw + (chh * 1024)) }
+    if kind == 2 { win_body_edit(cx, cy, cw + (chh * 1024)) }
+    return 0
+}
+
+fn draw_dropdown(m: i32) -> i32 {
+    let x = 4 + ((m - 1) * 48)
+    let y = 22
+    let w = 120
+    let h = 62
+    gfx_rect(x, y, w + (h * 1024) + (8 * 1048576))
+    gfx_rect(x + 1, y + 1, (w - 2) + ((h - 2) * 1024) + (7 * 1048576))
+    let hov = load32(23616)
+    let b = 100 + (m * 10)
+    if hov == b { gfx_rect(x + 2, y + 2, (w - 4) + (18 * 1024) + (1 * 1048576)) }
+    if hov == (b + 1) { gfx_rect(x + 2, y + 22, (w - 4) + (18 * 1024) + (1 * 1048576)) }
+    if hov == (b + 2) { gfx_rect(x + 2, y + 42, (w - 4) + (18 * 1024) + (1 * 1048576)) }
+    if m == 1 { gfx_text(x + 6, y + 3, "New" + 268435456) }
+    if m == 1 { gfx_text(x + 6, y + 23, "Close" + 268435456) }
+    if m == 2 { gfx_text(x + 6, y + 3, "Check" + 268435456) }
+    if m == 2 { gfx_text(x + 6, y + 23, "About" + 268435456) }
+    if m == 3 { gfx_text(x + 6, y + 3, "Log" + 268435456) }
+    if m == 3 { gfx_text(x + 6, y + 23, "Info" + 268435456) }
+    if m == 3 { gfx_text(x + 6, y + 43, "Editor" + 268435456) }
+    return 0
+}
+
+fn draw_menu() -> i32 {
+    let w = load32(23048)
+    let mh = w >> 1
+    gfx_rect(0, 0, mh + (20 * 1024) + (7 * 1048576))
+    gfx_rect(mh, 0, ((w - mh) + (20 * 1024) + (7 * 1048576)))
+    let hov = load32(23616)
+    if hov == 1 { gfx_rect(4, 2, 48 + (16 * 1024) + (1 * 1048576)) }
+    if hov == 2 { gfx_rect(52, 2, 48 + (16 * 1024) + (1 * 1048576)) }
+    if hov == 3 { gfx_rect(100, 2, 48 + (16 * 1024) + (1 * 1048576)) }
+    gfx_text(8, 2, "File")
+    gfx_text(56, 2, "Edit")
+    gfx_text(104, 2, "View")
+    if hov == 1 { gfx_text(8, 2, "File" + 251658240) }
+    if hov == 2 { gfx_text(56, 2, "Edit" + 251658240) }
+    if hov == 3 { gfx_text(104, 2, "View" + 251658240) }
+    gfx_text(w - 108, 2, "DsOS Desktop" + 251658240)
+    return 0
+}
+
+fn gui_draw() -> i32 {
+    gfx_clipfull()
+    let dh = load32(23052)
+    let dhalf = load32(23048) >> 1
+    gfx_rect(0, 0, dhalf + (dh * 1024) + 1048576)
+    gfx_rect(dhalf, 0, ((load32(23048) - dhalf) + (dh * 1024) + 1048576))
+    draw_menu()
+    let i = 0
+    while i < 3 {
+        win_draw(i)
+        i = i + 1
+    }
+    gfx_clipfull()
+    let mo = load32(23640)
+    if mo != 0 { draw_dropdown(mo) }
+    return 0
+}
+
+// ---------- 交互 ----------
+fn win_scroll(code: i32) -> i32 {
+    let sc = load32(23668)
+    if code < 610 { if sc > 0 { sc = sc - 1 } }
+    if code >= 610 {
+        if code < 620 { sc = sc + 1 }
+    }
+    if code >= 620 { sc = sc + 10 }
+    let n = load32(20224)
+    let maxs = 0
+    if n > 20 { maxs = n - 20 }
+    if sc > maxs { sc = maxs }
+    store32(23668, sc)
+    return 0
+}
+
+fn win_hide_top() -> i32 {
+    store32(23748, 0)
+    return 0
+}
+
+fn menu_do(m: i32, it: i32) -> i32 {
+    if m == 1 {
+        if it == 0 { store32(20224, 0) }
+        if it == 1 { win_hide_top() }
+    }
+    if m == 2 {
+        if it == 0 {
+            if load32(23664) == 0 { store32(23664, 1) } else { store32(23664, 0) }
+        }
+        if it == 1 { win_find_raise(0) }
+    }
+    if m == 3 {
+        if it == 0 { win_find_raise(1) }
+        if it == 1 { win_find_raise(0) }
+        if it == 2 { win_find_raise(2) }
+    }
+    return 0
+}
+
+fn gui_click() -> i32 {
+    let h = gui_hit()
+    if h == 0 {
+        store32(23640, 0)
+        store32(23612, 1)
+        return 0
+    }
+    if h < 4 {
+        if load32(23640) == h {
+            store32(23640, 0)
+        } else {
+            store32(23640, h)
+        }
+        store32(23612, 1)
+        return 0
+    }
+    if h >= 100 {
+        if h < 200 {
+            let m = 0
+            let it = 0
+            if h >= 110 && h <= 112 {
+                m = 1
+                it = h - 110
+            }
+            if h >= 120 && h <= 122 {
+                m = 2
+                it = h - 120
+            }
+            if h >= 130 && h <= 132 {
+                m = 3
+                it = h - 130
+            }
+            store32(23640, 0)
+            menu_do(m, it)
+            store32(23612, 1)
+            return 0
+        }
+    }
+    if h >= 200 {
+        if h < 300 {
+            win_raise(h - 200)
+            store32(23624, 2)
+            store32(23628, 1)
+            store32(23632, load32(23568) - load32(23728))
+            store32(23636, load32(23572) - load32(23732))
+            store32(23612, 1)
+            return 0
+        }
+    }
+    if h >= 300 {
+        if h < 400 {
+            win_raise(h - 300)
+            store32(23624, 2)
+            win_hide_top()
+            store32(23612, 1)
+            return 0
+        }
+    }
+    if h >= 400 {
+        if h < 500 {
+            win_raise(h - 400)
+            store32(23624, 2)
+            store32(23612, 1)
+            return 0
+        }
+    }
+    if h >= 500 {
+        if h < 600 {
+            if load32(23664) == 0 { store32(23664, 1) } else { store32(23664, 0) }
+            store32(23612, 1)
+            return 0
+        }
+    }
+    if h >= 600 {
+        if h < 700 {
+            win_scroll(h - 600)
+            store32(23612, 1)
+            return 0
+        }
+    }
+    if h >= 700 {
+        win_raise(h - 700)
+        store32(23624, 2)
+        store32(23612, 1)
+        return 0
+    }
+    return 0
+}
+
+fn sc_gui(sc: i32) -> i32 {
+    let t = "1234567890qwertyuiopasdfghjklzxcvbnm"
+    if sc == 28 { return 13 }
+    if sc == 14 { return 8 }
+    if sc == 57 { return 32 }
+    if sc > 1 { if sc < 12 { return load8(t + (sc - 2)) } }
+    if sc > 15 { if sc < 26 { return load8(t + (10 + (sc - 16))) } }
+    if sc > 29 { if sc < 39 { return load8(t + (20 + (sc - 30))) } }
+    if sc > 43 { if sc < 51 { return load8(t + (29 + (sc - 44))) } }
+    return 0
+}
+
+fn gui_key(sc: i32) -> i32 {
+    if sc == 1 {
+        if load32(23040) == 1 { return gui_leave() }
+        gui_exit()
+    }
+    if load32(23640) != 0 {
+        if sc == 28 {
+            store32(23640, 0)
+            store32(23612, 1)
+            return 0
+        }
+    }
+    if load32(23744) != 2 { return 0 }
+    if sc == 28 {
+        let n = load32(23644)
+        if n > 0 {
+            let i = 0
+            while i < n {
+                store8(24128 + i, load8(24064 + i))
+                i = i + 1
+            }
+            store8(24128 + n, 0)
+            logstore(24128)
+            store8(24064, 0)
+            store32(23644, 0)
+            store32(23612, 1)
+            store32(23668, 0)
+        }
+        return 0
+    }
+    if sc == 14 {
+        let n = load32(23644)
+        if n > 0 {
+            n = n - 1
+            store8(24064 + n, 0)
+            store32(23644, n)
+            store32(23612, 1)
+        }
+        return 0
+    }
+    let ch = sc_gui(sc)
+    if ch != 0 {
+        let n = load32(23644)
+        if n < 40 {
+            store8(24064 + n, ch)
+            store8(24064 + n + 1, 0)
+            store32(23644, n + 1)
+            store32(23612, 1)
+        }
+    }
+    return 0
+}
+
+fn gui_exit() -> i32 {
+    if shutdown() == 0 { halt() }
+    halt()
+    return 0
+}
+
+// GUI 事件循环：一次迭代 = 消费事件 + （脏了才）整屏重绘到后台缓冲 + blit + 光标
+fn gui_iter() -> i32 {
+    let g = load32(23608) + 1
+    store32(23608, g)
+    let s0 = in8(100)
+    if (s0 & 1) == 1 {
+        if (s0 & 32) == 0 {
+            if load32(23652) == 0 {
+                store32(23656, in8(96))
+                store32(23652, 1)
+            } else {
+                let junk = in8(96)
+            }
+        }
+    }
+    if load32(23604) != 0 {
+        cursor_restore()
+        store32(23604, 0)
+        store32(23676, 1)
+    }
+    if load32(23652) != 0 {
+        store32(23652, 0)
+        let sc = load32(23656)
+        let brk = sc & 128
+        if brk == 0 { gui_key(sc) }
+    }
+    let b = load32(23576)
+    if b != load32(23620) {
+        store32(23620, b)
+        let lbt = b & 1
+        if lbt == 1 { gui_click() }
+    }
+    if load32(23628) != 0 {
+        if (load32(23576) & 1) == 0 {
+            store32(23628, 0)
+        } else {
+            let nx = 0
+            if load32(23568) > load32(23632) { nx = load32(23568) - load32(23632) }
+            let ny = 20
+            if load32(23572) > load32(23636) { ny = load32(23572) - load32(23636) }
+            if ny < 20 { ny = 20 }
+            if nx > (load32(23048) - 60) { nx = load32(23048) - 60 }
+            if ny > (load32(23052) - 40) { ny = load32(23052) - 40 }
+            store32(23728, nx)
+            store32(23732, ny)
+            store32(23612, 1)
+        }
+    }
+    let hv = gui_hit()
+    if hv != load32(23616) {
+        store32(23616, hv)
+        store32(23612, 1)
+    }
+    if load32(23744) == 2 {
+        let ph = g & 511
+        if ph == 0 {
+            if load32(23660) == 0 { store32(23660, 1) } else { store32(23660, 0) }
+            store32(23612, 1)
+        }
+    }
+    if load32(23612) != 0 {
+        store32(23612, 0)
+        gui_draw()
+        gfx_blit()
+        store32(23676, 1)
+    }
+    if load32(23676) != 0 {
+        store32(23676, 0)
+        cursor_save()
+        cursor_draw()
+    }
+    mouse_poll()                    // 轮询兜底：IRQ12 丢失/没开也能收到鼠标数据
+    delay(2500)
+    return 0
+}
+
+// 轮询兜底：不依赖 IRQ12，直接查 0x64；OBF+AUX 就读 0x60 喂 3 字节状态机。
+// 与 mouse_irq 的解析逻辑保持一致（同一份拷贝，避免共享函数引入 T2 代码生成风险）。
+fn mouse_poll() -> i32 {
+    let st = in8(100)
+    store32(23674, st)              // 0x5C7A 最后一次 0x64 状态
+    if (st & 1) == 1 {
+        if (st & 32) != 0 {
+            let b = in8(96)
+            let m = load32(23580)
+            let sync = b & 8
+            if m == 0 {
+                if sync != 0 {
+                    store32(23576, b & 7)
+                    store32(23580, 1)
+                }
+            }
+            if m == 1 {
+                let dx = b
+                if b > 127 { dx = b - 256 }
+                store32(23596, dx + 256)
+                store32(23580, 2)
+            }
+            if m == 2 {
+                let dx = load32(23596)
+                let mx = load32(23568)
+                if dx > 256 { mx = mx + (dx - 256) }
+                if dx < 256 {
+                    if mx > (256 - dx) { mx = mx - (256 - dx) } else { mx = 1 }
+                }
+                let up = 0
+                if b > 127 { up = 256 - b }
+                let my = load32(23572)
+                if up > 0 { my = my + up }
+                if up == 0 {
+                    if my > b { my = my - b } else { my = 1 }
+                }
+                let mxm = load32(23048) - ((load32(23100) * 8) + 1)
+                let mym = load32(23052) - ((load32(23100) * 8) + 1)
+                if mx > mxm { mx = mxm }
+                if my > mym { my = mym }
+                store32(23568, mx)
+                store32(23572, my)
+                store32(23604, 1)
+                store32(23580, 0)
+            }
+        }
+    }
+    return 0
+}
+
+// 把 0xB8000 的 80x25 文本控制台重绘到图形屏（VBE 模式），供 GUI 退回文本用
+fn con_redraw() -> i32 {
+    if load32(23040) != 1 { return 0 }
+    store32(23076, 0)                       // 直接画显存（不走后台缓冲）
+    gfx_clipfull()
+    let hh = load32(23052)
+    let half = load32(23048) >> 1
+    gfx_rect(0, 0, half + (hh * 1024))
+    gfx_rect(half, 0, ((load32(23048) - half) + (hh * 1024)))
+    let r = 0
+    while r < 25 {
+        let c = 0
+        while c < 80 {
+            let b = 122880 + (((r * 80) + c) * 2)
+            con_cell(r, c, load8(b) + (load8(b + 1) * 256))
+            c = c + 1
+        }
+        r = r + 1
+    }
+    return 0
+}
+
+// GUI -> 文本控制台（ESC）：恢复光标、关 GUI、重绘控制台；主循环回到文本 shell
+fn gui_leave() -> i32 {
+    cursor_restore()
+    store32(23584, 0)                       // gui_active = 0
+    store32(23604, 0)
+    store32(23676, 0)
+    // 屏蔽 IRQ1：文本 shell 用轮询读 8042；若 IRQ1 还开着，kbd_irq 会先把扫描码取走
+    // （gui_active=0 时 kbd_irq 只读不投递）→ 文本 shell 收不到命令。
+    out8(33, 250)                           // 0x21 IMR=0xFA：保留 IRQ0/IRQ2，屏蔽 IRQ1
+    kbd_drain()
+    con_redraw()
+    return 0
+}
+
+fn gui_enter() -> i32 {
+    kbd_drain()
+    if load32(23040) != 1 { gfx_on() }
+    let n = (load32(23048) * load32(23052)) * load32(23080)
+    store32(23076, kmalloc(n))
+    store32(23072, 1)
+    mouse_init()
+    mouse_enable()
+    pic_remap()
+    pit_init()
+    out8(33, 248)
+    out8(161, 239)
+    store32(23584, 1)
+    store32(23604, 0)
+    store32(23608, 0)
+    store32(23612, 1)
+    store32(23616, 0)
+    store32(23620, 0)
+    store32(23624, 2)
+    store32(23628, 0)
+    store32(23640, 0)
+    store32(23644, 0)
+    store32(23652, 0)
+    store32(23656, 0)
+    store32(23660, 1)
+    store32(23664, 0)
+    store32(23668, 0)
+    store32(23676, 0)
+    store8(24064, 0)
+    store8(24128, 0)
+    gui_layout()
+    sti()
+    return 0
+}
+
+
+// ---------- PS/2 鼠标驱动（IRQ12 / 向量 44 = 0x2C）----------
+// 状态（低端内存，均在 0x5C00 之后）：
+//   0x5C10 mx       鼠标 x（1..310）
+//   0x5C14 my       鼠标 y（1..189）
+//   0x5C18 buttons  按键位（bit0 左 / bit1 右 / bit2 中）
+//   0x5C1C mstate   3 字节状态机（0 空闲 / 1 已收第 1 字节 / 2 已收第 2 字节）
+//   0x5C20 gui_active  GUI 模式开关
+//   0x5C24 srt_x / 0x5C28 srt_y   光标保存时的坐标
+//   0x5C2C dx 暂存 / 0x5C30 dy 暂存
+//   0x5C34 moved    移动标志（主循环消费）
+//   0x5C60 irq_cnt  鼠标中断计数
+//   0x5D00..0x5D3F  光标背景保存区（8x8 = 64 字节）
+// 所有等待循环都有上界：unicorn 没有真实硬件，不能让内核卡死。
+fn ps2_wait_in() -> i32 {
+    let i = 0
+    while i < 3000 {
+        let ib = in8(100) & 2
+        if ib == 0 {
+            i = 3000
+        } else {
+            i = i + 1
+        }
+    }
+    return 0
+}
+
+fn ps2_wait_out() -> i32 {
+    let i = 0
+    let r = 0
+    while i < 3000 {
+        let ob = in8(100) & 1
+        if ob == 1 {
+            r = 1
+            i = 3000
+        } else {
+            i = i + 1
+        }
+    }
+    return r
+}
+
+fn ps2_cmd(b: i32) -> i32 {
+    ps2_wait_in()
+    out8(100, b)
+    return 0
+}
+
+fn ps2_data(b: i32) -> i32 {
+    ps2_wait_in()
+    out8(96, b)
+    return 0
+}
+
+fn ps2_read() -> i32 {
+    ps2_wait_out()
+    return in8(96)
+}
+
+fn ps2_drain() -> i32 {
+    // 只丢弃鼠标（AUX=0x20）数据，绝不吃键盘字节；等待循环有上界。
+    // 注意：这里刻意用「顺序 if」而非嵌套 if —— mcc10(mcc10.ds) 对
+    // 「带括号条件 + 嵌套 if/else」的解析有 bug（会丢失后续函数），T2 构建需要扁平结构。
+    let i = 0
+    while i < 64 {
+        let s = in8(100)
+        let hit = s & 33
+        if hit == 1 { i = 64 }
+        if hit == 33 { store32(23600, in8(96)) }
+        if hit == 33 { i = i + 1 }
+        if hit == 0 { i = 64 }
+    }
+    return 0
+}
+
+// 【IRQ1 健壮性补丁】清空 8042 输出缓冲中的残留字节（GUI 入口用）。
+// 背景：GUI 模式完全依赖 IRQ1 逐字节驱动、不轮询 8042；进入 GUI 时若输出缓冲残留
+// 字节（OBF 常 1、上升沿在 PIC 重映射期丢失），后续按键不再产生 IRQ1 边沿 → 键盘
+// 永久失联（T2 路径实测；mini 因时序不同未触发）。丢弃是安全的：GUI 只用 make 码。
+// 清空 8042 输出缓冲里的所有字节（键盘+鼠标+控制器 ACK）；有上界
+fn ps2_drain_all() -> i32 {
+    let i = 0
+    while i < 32 {
+        let st = in8(100)
+        if (st & 1) == 1 {
+            let junk = in8(96)
+            i = i + 1
+        } else {
+            i = 32
+        }
+    }
+    return 0
+}
+
+fn kbd_drain() -> i32 {
+    let i = 0
+    while i < 16 {
+        let s = in8(100)
+        if (s & 1) == 1 {
+            let junk = in8(96)
+            i = i + 1
+        } else {
+            i = 16
+        }
+    }
+    return 0
+}
+
+fn mouse_init() -> i32 {
+    // 注意：不能因为"输出缓冲有键盘字节"就跳过初始化（真机会整只鼠标失效）
+    ps2_drain_all()                 // 清空所有残留（含控制器 ACK）
+    ps2_cmd(168)                    // 0xA8 启用第二 PS/2 端口
+    ps2_drain_all()
+    ps2_cmd(32)                     // 0x20 读配置字节
+    let c = ps2_read()
+    let cc = (c | 3) & 223           // 置 IRQ1/IRQ12，清 bit5（aux 时钟）
+    ps2_cmd(96)                     // 0x60 写回配置字节
+    ps2_data(cc)
+    ps2_drain_all()                 // 清掉控制器 ACK（否则会被当成鼠标首字节）
+    store32(23672, cc)              // 0x5C78 记录最终配置字节（mousetest 显示）
+    store32(23792, c)               // 0x5CF0 记录原始读到的配置字节
+    ps2_cmd(212)                    // 0xD4 下一条给鼠标
+    ps2_data(255)                   // 0xFF 复位（触摸板/外接鼠标都靠它进入标准 PS/2 模式）
+    ps2_drain_all()
+    ps2_cmd(212)                    // 0xD4
+    ps2_data(246)                   // 0xF6 默认设置（3 字节包）
+    ps2_drain_all()
+    store32(23568, load32(23048) >> 1)   // 0x5C10 屏幕中央
+    store32(23572, load32(23052) >> 1)   // 0x5C14
+    store32(23576, 0)               // 0x5C18
+    store32(23580, 0)               // 0x5C1C
+    store32(23584, 0)               // 0x5C20 gui_active = 0（文本模式）
+    store32(23588, load32(23048) >> 1)   // 0x5C24
+    store32(23592, load32(23052) >> 1)   // 0x5C28
+    store32(23596, 0)               // 0x5C2C
+    store32(23600, 0)               // 0x5C30
+    store32(23604, 0)               // 0x5C34
+    store32(23648, 0)               // 0x5C60
+    return 0
+}
+
+fn mouse_enable() -> i32 {
+    ps2_drain_all()
+    ps2_cmd(212)                    // 0xD4
+    ps2_data(244)                   // 0xF4 开启数据上报
+    ps2_drain_all()
+    return 0
+}
+
+// IRQ12 处理器：从片 EOI -> 主片 EOI
+fn mouse_irq() -> i32 {
+    push_all()
+    store32(23648, load32(23648) + 1)
+    store32(23674, in8(100))        // 0x5C7A 最后一次 0x64 状态（mousetest 显示）
+    let b = in8(96)
+    let st = load32(23580)
+    let sync = b & 8
+    if st == 0 {
+        if sync != 0 {              // bit3=1 表示包同步
+            store32(23576, b & 7)
+            store32(23580, 1)
+        }
+    } else {
+        if st == 1 {
+            let dx = b
+            if b > 127 { dx = b - 256 }
+            store32(23596, dx + 256)        // 偏置成 0..511：避免 32 位负值零扩展成巨大正数
+            store32(23580, 2)
+        } else {
+            if st == 2 {
+                let dx = load32(23596)
+                let mx = load32(23568)
+                if dx > 256 { mx = mx + (dx - 256) }
+                if dx < 256 {
+                    if mx > (256 - dx) { mx = mx - (256 - dx) } else { mx = 1 }
+                }
+                let up = 0
+                if b > 127 { up = 256 - b }
+                let my = load32(23572)
+                if up > 0 { my = my + up }
+                if up == 0 {
+                    if my > b { my = my - b } else { my = 1 }
+                }
+                let mxm = load32(23048) - ((load32(23100) * 8) + 1)
+                let mym = load32(23052) - ((load32(23100) * 8) + 1)
+                if mx > mxm { mx = mxm }
+                if my > mym { my = mym }
+                store32(23568, mx)
+                store32(23572, my)
+                store32(23604, 1)
+                store32(23580, 0)
+            } else {
+                store32(23580, 0)
+            }
+        }
+    }
+    out8(160, 32)                   // EOI 从片
+    out8(32, 32)                    // EOI 主片
+    pop_all()
+    irq_return()
+    return 0
+}
+
+// ---------- 软件光标（画在显存上；VBE 下放大 2 倍 = 16x16，兼容 32bpp/8bpp）----------
+// 保存区 0x8000（16x16 像素：32bpp 1 KiB / 8bpp 256 B；us=1 时只用 8x8）
+fn cursor_size() -> i32 {
+    return load32(23100) * 8               // 2 -> 16, 1 -> 8
+}
+
+fn cursor_save() -> i32 {
+    let x = load32(23568)
+    let y = load32(23572)
+    let fb = load32(23044)
+    let pitch = load32(23056)
+    let sz = load32(23100) * 8
+    let rr = 0
+    if load32(23080) == 4 {
+        while rr < sz {
+            let cc = 0
+            while cc < sz {
+                store32(32768 + (((rr * sz) + cc) * 4), load32(fb + (((y + rr) * pitch) + ((x + cc) * 4))))
+                cc = cc + 1
+            }
+            rr = rr + 1
+        }
+    } else {
+        while rr < sz {
+            let cc = 0
+            while cc < sz {
+                store8(32768 + ((rr * sz) + cc), load8(fb + (((y + rr) * pitch) + (x + cc))))
+                cc = cc + 1
+            }
+            rr = rr + 1
+        }
+    }
+    store32(23588, x)
+    store32(23592, y)
+    return 0
+}
+
+fn cursor_restore() -> i32 {
+    let x = load32(23588)
+    let y = load32(23592)
+    let fb = load32(23044)
+    let pitch = load32(23056)
+    let sz = load32(23100) * 8
+    let rr = 0
+    if load32(23080) == 4 {
+        while rr < sz {
+            let cc = 0
+            while cc < sz {
+                store32(fb + (((y + rr) * pitch) + ((x + cc) * 4)), load32(32768 + (((rr * sz) + cc) * 4)))
+                cc = cc + 1
+            }
+            rr = rr + 1
+        }
+    } else {
+        while rr < sz {
+            let cc = 0
+            while cc < sz {
+                store8(fb + (((y + rr) * pitch) + (x + cc)), load8(32768 + ((rr * sz) + cc)))
+                cc = cc + 1
+            }
+            rr = rr + 1
+        }
+    }
+    return 0
+}
+
+fn cursor_draw() -> i32 {
+    let x = load32(23568)
+    let y = load32(23572)
+    let s = load32(23100)
+    let sv = load32(23076)
+    store32(23076, 0)
+    gfx_clipfull()
+    gfx_rect(x + (2 * s), y, (4 * s) + ((8 * s) * 1024))
+    gfx_rect(x, y + (2 * s), (8 * s) + ((4 * s) * 1024))
+    gfx_rect(x + (3 * s), y + s, (2 * s) + ((6 * s) * 1024) + (15 * 1048576))
+    gfx_rect(x + s, y + (3 * s), (6 * s) + ((2 * s) * 1024) + (15 * 1048576))
+    store32(23076, sv)
+    return 0
+}
+
 // ---------- 日志落盘（热复位交接）----------
-// 把日志环 0x4000..0x4EFF（3840 B）拷到低端内存 0x10000，
-// 在 0x10010 写魔数 "DSLG"，然后软复位（端口 0x64 写 0xFE）。
-// 复位后 MBR 在实模式下检查魔数，用 int 13h AH=43 写进日志分区。
+// 把日志环 0x4000..0x4EFF（3840 B）拷到低端内存 0x1C000（避开内核镜像：
+// T2 内核约 43.6KB，结束于 0x9000+0xAA81≈0x13A81 < 0x1C000；mini 内核也 < 0x1C000），
+// 在 0x1C010 写魔数 DSLG，然后软复位（端口 0x64 写 0xFE）。
 fn savelog() -> i32 {
     let i = 0
     while i < 3840 {
-        store8(65536 + i, load8(16384 + i))
+        store8(114688 + i, load8(16384 + i))
         i = i + 1
     }
-    store8(65552, 68)          // 'D' 0x10010
-    store8(65553, 83)          // 'S'
-    store8(65554, 76)          // 'L'
-    store8(65555, 71)          // 'G'
+    store8(114704, 68)         // 'D' 0x1C010
+    store8(114705, 83)         // 'S'
+    store8(114706, 76)         // 'L'
+    store8(114707, 71)         // 'G'
     out8(100, 254)             // 0x64 <- 0xFE：暖复位
     return 0
 }
@@ -366,6 +3508,8 @@ fn setup_idt() -> i32 {
         v = v + 1
     }
     idt_set(32, fnaddr(timer_irq), cs)      // IRQ0
+    idt_set(33, fnaddr(kbd_irq), cs)        // IRQ1 键盘
+    idt_set(44, fnaddr(mouse_irq), cs)      // IRQ12 鼠标（从片向量 0x28+4）
     store16(20256, 767)                     // IDTR limit = 48*16-1
     store32(20258, 20480)                   // base = 0x5000
     store32(20262, 0)
@@ -373,37 +3517,123 @@ fn setup_idt() -> i32 {
     return 0
 }
 
+// 开机自动进 GUI（仅 VBE）：显示启动日志约 2-3 秒；这期间按 ESC 留在文本 shell。
+// 单独成函数：mini 的栈槽是 8 位偏移，_start 里局部变量已接近上限。
+fn auto_gui() -> i32 {
+    let left = 3000000
+    let skipgui = 0
+    while left > 0 {
+        let ks = in8(100)
+        if (ks & 1) == 1 {
+            let sk = in8(96)
+            if sk == 1 { skipgui = 1 }
+            left = 0
+        } else {
+            left = left - 1
+            out8(128, 0)
+        }
+    }
+    if skipgui == 0 { gui_enter() }
+    return 0
+}
+
+// mousetest：文本模式实时显示鼠标诊断（供真机拍照排查）
+// 标签全部用 ASCII 码直接 vga_put（不依赖字符串池，T2 生产内核也能可靠显示）
+//   row18: x= / y=        坐标（移动时应变化）
+//   row19: btn= / irq=    按键位 / IRQ12 计数（不动不变 → 中断/初始化问题）
+//   row20: cfg= / raw= / st=  配置字节 / 0x20 原始读值 / 最后 0x64 状态
+fn mousetest() -> i32 {
+    clear_row(18)
+    clear_row(19)
+    clear_row(20)
+    vga_put(18, 0, 120)
+    vga_put(18, 1, 61)
+    vga_put(18, 11, 121)
+    vga_put(18, 12, 61)
+    vga_put(19, 0, 98)
+    vga_put(19, 1, 116)
+    vga_put(19, 2, 110)
+    vga_put(19, 3, 61)
+    vga_put(19, 6, 105)
+    vga_put(19, 7, 114)
+    vga_put(19, 8, 113)
+    vga_put(19, 9, 61)
+    vga_put(20, 0, 99)
+    vga_put(20, 1, 102)
+    vga_put(20, 2, 103)
+    vga_put(20, 3, 61)
+    vga_put(20, 7, 114)
+    vga_put(20, 8, 97)
+    vga_put(20, 9, 119)
+    vga_put(20, 10, 61)
+    vga_put(20, 14, 115)
+    vga_put(20, 15, 116)
+    vga_put(20, 16, 61)
+    let i = 0
+    while i < 400 {
+        puthex32(18, 2, load32(23568))
+        puthex32(18, 13, load32(23572))
+        vga_put(19, 4, hexc(load32(23576) & 15))
+        puthex32(19, 10, load32(23648))
+        vga_put(20, 4, hexc((load32(23672) >> 4) & 15))
+        vga_put(20, 5, hexc(load32(23672) & 15))
+        vga_put(20, 11, hexc((load32(23792) >> 4) & 15))
+        vga_put(20, 12, hexc(load32(23792) & 15))
+        vga_put(20, 17, hexc((load32(23674) >> 4) & 15))
+        vga_put(20, 18, hexc(load32(23674) & 15))
+        delay(30000)
+        i = i + 1
+    }
+    return 0
+}
+
 fn _start() {
     store32(20224, 0)                   // 日志环计数清零
-
+    serial_init()                       // COM1 先初始化，后续 log() 双路输出
+    setup_idt()
+    task_init()                         // 多任务：安装两段上下文切换机器码桩
+    font_setup()                        // 内嵌 8x8 字体 -> 0x5400（不依赖 BIOS ROM）
+    font16_setup()                      // 内嵌 8x16 字体 -> 0x6000（VBE 控制台/大字号）
+    video_init()                        // 读 stage2 的 VBE 参数；无 VBE 则定 mode 13h 参数
+    heap_init()                         // 堆基址取决于视频路径（要 video_init 之后）
     clear()
     puts_at(0, 0, "DsOS v1.1  -  kernel compiled from Ds source")
     puts_at(1, 0, "Ds toolchain -> x86-64 machine code")
     divider()
     status_bar()
-    setup_idt()
+    // PS/2 鼠标初始化放到 gui_enter（文本模式不需要；也避免开机时误清 8042 键盘字节）
 
     let row = 4
-    row = log(row, "[boot] clear screen .................. ok")
-    row = log(row, "[boot] VGA 80x25 text mode ........... ok")
-    row = log(row, "[boot] heartbeat timer (port 0x80) ... armed")
-    row = log(row, "[boot] keyboard polling (0x64/0x60) .. armed")
-    row = log(row, "[boot] memory log ring 0x4000 ....... 60 slots")
-    row = log(row, "[boot] IDT 256 gates @0x5000 ......... loaded")
-    row = log(row, "[boot] ACPI S5 shutdown ............. ready")
-    row = log(row, "[boot] type 'help' then Enter")
+    row = log(row, "[boot] clear screen ......... ok")
+    row = log(row, "[boot] VGA 80x25 text ...... ok")
+    row = log(row, "[boot] heartbeat 0x80 ...... armed")
+    row = log(row, "[boot] keyboard 0x64/0x60 .. armed")
+    row = log(row, "[boot] log ring 0x4000 ..... 60 slots")
+    row = log(row, "[boot] IDT 256 @0x5000 ..... loaded")
+    row = log(row, "[boot] heap @0x20000 ....... ready")
+    row = log(row, "[boot] ACPI S5 shutdown .... ready")
+    row = log(row, "[boot] type help + Enter")
     row = log(row, "[boot] entering main loop")
 
     clear_row(22)
     puts_at(22, 0, "cmd> ")
 
+    // VBE 可用：显示启动日志后自动进 GUI（ESC = 留在文本 shell）
+    if load32(23040) == 1 { row = log(row, "[boot] auto GUI (ESC = text mode)") }
+    if load32(23040) == 1 { auto_gui() }
+
     let hsh = 0
     let nlen = 0
     let beat = 0
     while 1 == 1 {
+        if load32(23584) != 0 {
+            gui_iter()                      // GUI 模式：事件循环 + 脏矩形重绘
+        } else {
         beat = beat + 1
         heartbeat(beat)
-        if (beat & 7) == 0 {
+        store32(24488, beat)                // 0x5FA8 main 任务心跳（QEMU 验证轮转用）
+        let bph = beat & 7
+        if bph == 0 {
             let t = load32(20232)
             puts_at(24, 52, "[tick ")
             vga_put(24, 58, hexc((t >> 12) & 15))
@@ -412,10 +3642,15 @@ fn _start() {
             vga_put(24, 61, hexc(t & 15))
             puts_at(24, 62, " ]")
         }
-        delay(30000)
+        // 调度器开启后 main 只是 3 个任务之一，轮转切片小 → 键盘要轮询得更勤，
+        // 否则 8042 的 1 字节输出缓冲会丢键（实测 "mem"/ESC 会丢）。
+        let dl = 30000
+        if load32(24320) != 0 { dl = 1500 }
+        delay(dl)
 
         let st = in8(100)
-        if (st & 1) == 1 {
+        let kbt = st & 1
+        if kbt == 1 {
             let sc = in8(96)
             if sc == 1 { halt() }
             if sc == 28 {                       // Enter
@@ -423,38 +3658,122 @@ fn _start() {
                     let known = 0
                     if hsh == 50025 {           // help
                         known = 1
-                        row = log(row, "[cmd] help ------------------------")
-                        row = log(row, "[cmd]   help      this text")
-                        row = log(row, "[cmd]   log       dump memory log ring")
-                        row = log(row, "[cmd]   shutdown  ACPI S5 power off")
-                        row = log(row, "[cmd]   off       same as shutdown")
-                        row = log(row, "[cmd]   exc       trigger int3 (panic test)")
-                        row = log(row, "[cmd]   irq       arm PIC+PIT, enable IRQ0")
-                        row = log(row, "[cmd]   savelog   save log to USB then reboot")
-                        row = log(row, "[cmd]   ESC       halt CPU")
-                        row = log(row, "[cmd] ------------------------------")
+                        // 固定行输出（覆盖启动日志区）：命令多了以后也不会把第一行顶出屏幕
+                        puts_at(4, 0, "[cmd]   help      this text")
+                        puts_at(5, 0, "[cmd] log   dump log ring")
+                        puts_at(6, 0, "[cmd]   shutdown  ACPI S5 power off")
+                        puts_at(7, 0, "[cmd]   off       same as shutdown")
+                        puts_at(8, 0, "[cmd] exc   int3 panic test")
+                        puts_at(9, 0, "[cmd] irq   PIC+PIT + IRQ0")
+                        puts_at(10, 0, "[cmd] mem   heap stats")
+                        puts_at(11, 0, "[cmd] kbd   IRQ1 + stats")
+                        puts_at(12, 0, "[cmd] mousetest  mouse diag live (row 20)")
+                        puts_at(13, 0, "[cmd] gui   GUI desktop + mouse")
+                        puts_at(14, 0, "[cmd] serial  COM1 debug on/off")
+                        puts_at(15, 0, "[cmd] memtest alloc/free/merge test")
+                        puts_at(16, 0, "[cmd] tasks  preemptive multitasking")
+                        puts_at(17, 0, "[cmd] disk   ATA PIO: read LBA0 MBR sig")
+                        puts_at(18, 0, "[cmd] ring3  CPL3 task + int 0x80 syscalls")
+                        puts_at(19, 0, "[cmd] savelog  log to USB, reboot")
+                        puts_at(20, 0, "[cmd]   ESC       halt CPU")
+                        row = 21
                     }
                     if hsh == 55842 {           // log
                         known = 1
                         dump_log()
-                        puts_at(2, 0, "---- memory log ring --------------------------------")
-                        puts_at(20, 0, "---- end of log -------------------------------------")
+                        puts_at(2, 0, "---- memory log ring ----")
+                        puts_at(20, 0, "---- end of log ----")
                         row = 20
                     }
                     if hsh == 14225 {           // savelog
                         known = 1
-                        row = log(row, "[log] copying log to low memory 0x10000")
-                        row = log(row, "[log] rebooting; MBR will write it to disk")
+                        row = log(row, "[log] copy to 0x1C000 (safe low mem)")
+                        row = log(row, "[log] reboot; MBR writes disk")
                         savelog()
                     }
                     if hsh == 52684 {           // irq
                         known = 1
-                        row = log(row, "[irq] remapping PIC to 0x20/0x28")
+                        row = log(row, "[irq] remap PIC 0x20/0x28")
                         pic_remap()
-                        row = log(row, "[irq] PIT channel 0 @ 50 Hz")
+                        row = log(row, "[irq] PIT 50Hz")
                         pit_init()
-                        row = log(row, "[irq] enabling interrupts (sti)")
+                        row = log(row, "[irq] sti")
                         sti()
+                    }
+                    if hsh == 50597 {           // gui
+                        known = 1
+                        gui_enter()
+                    }
+                    if hsh == 14848 {           // serial
+                        known = 1
+                        if load32(24496) == 0 {
+                            serial_init()
+                            row = log(row, "[serial] COM1 on 115200 8N1")
+                        } else {
+                            store32(24496, 0)
+                            row = log(row, "[serial] COM1 off")
+                        }
+                    }
+                    if hsh == 17062 {           // tasks
+                        known = 1
+                        if load32(24320) == 0 {
+                            pic_remap()
+                            pit_init()
+                            out8(33, 254)       // 只开 IRQ0
+                            row = log(row, "[tasks] round-robin 50Hz: main + a + b")
+                            tasks_start()
+                            puts_at(23, 0, "tasks running: read mem 0x5FA0/0x5FA4")
+                        } else {
+                            row = log(row, "[tasks] already running")
+                        }
+                    }
+                    if hsh == 41931 {           // disk
+                        known = 1
+                        row = disk_report(row)
+                    }
+                    if hsh == 24227 {           // ring3
+                        known = 1
+                        row = log(row, "[ring3] setup GDT/TSS/paging, enter CPL3")
+                        ring3_run()
+                        row = log(row, "[ring3] sys_exit -> back in ring0 ok")
+                    }
+                    if hsh == 29513 {           // mousetest
+                        known = 1
+                        row = log(row, "[cmd] mousetest: move mouse, watch row 20")
+                        mousetest()
+                        row = log(row, "[cmd] mousetest done")
+                    }
+                    if hsh == 54321 {           // kbd
+                        known = 1
+                        out8(33, 252)               // 解除 IRQ0+IRQ1 屏蔽
+                        sti()
+                        row = log(row, "[kbd] IRQ1 armed")
+                        puts_at(23, 0, "kbd IRQs: ")
+                    }
+                    if hsh == 56607 {           // mem
+                        known = 1
+                        let p = kmalloc(64)
+                        mem_report()
+                        puts_at(11, 0, "last alloc ")
+                        puthex32(11, 11, p)
+                        puts_at(12, 0, "kmalloc(64) ok (free-list)")
+                    }
+                    if hsh == 44415 {           // memtest
+                        known = 1
+                        row = log(row, "[memtest] alloc 10x64, free 5, alloc 5")
+                        run_memtest()
+                        mem_report()
+                        puts_at(11, 0, "overlap ")
+                        puthex32(11, 8, load32(21312))
+                        puts_at(12, 0, "reused  ")
+                        puthex32(12, 8, load32(21316))
+                        puts_at(13, 0, "merge   ")
+                        puthex32(13, 8, load32(21320))
+                        puts_at(14, 0, "used    ")
+                        puthex32(14, 8, load32(21324))
+                        if load32(21312) == 0 {
+                            row = 15
+                        }
                     }
                     if hsh == 48512 {           // exc
                         known = 1
@@ -502,6 +3821,7 @@ fn _start() {
                     }
                 }
             }
+        }
         }
     }
 }
